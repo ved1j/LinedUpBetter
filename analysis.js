@@ -60,7 +60,11 @@ function usageCtx(m, basis) {
     const v = value(p, basis);
     if (v < 8 || !p.proTeamId) continue;
     const g = played[p.proTeamId] || 0;
-    const base = g >= 3 ? Math.min(1, (p.stats?.season?.gp || 0) / g) : 1; // share of team games they played
+    // Share of team games they played: recency-weighted over the game-log window when we
+    // have logs (the smart blend leans on recent games, so the cast those games were
+    // played with is the baseline), else over the season.
+    const recent = m.logStart && p.logChecked ? recentPresence(m, p) : null;
+    const base = recent ?? (g >= 3 ? Math.min(1, (p.stats?.season?.gp || 0) / g) : 1);
     const x = { p, v, base };
     own.set(p.id, x);
     if (!byTeam.has(p.proTeamId)) byTeam.set(p.proTeamId, []);
@@ -73,6 +77,14 @@ function usageCtx(m, basis) {
   u = { byTeam, own, norm, cache: new Map() };
   byBasis.set(basis, u);
   return u;
+}
+function recentPresence(m, p) {
+  const games = Object.keys(m.proTeams[p.proTeamId]?.games || {}).map(Number).filter(sp => sp >= m.logStart && sp < m.currentSP).sort((a, b) => a - b);
+  if (games.length < 3) return null;
+  const mine = new Set((p.log || []).filter(g => g[2] > 0).map(g => g[0]));
+  let w = 0, x = 0;
+  games.forEach((sp, i) => { const k = 0.5 ** ((games.length - 1 - i) / 10); w += k; if (mine.has(sp)) x += k; });
+  return w ? x / w : null;
 }
 // Expected share of games a player plays on a day: 0 if injured; otherwise their usual
 // rate (regulars miss a few games anyway), but at least 85% once healthy, so only real
@@ -133,29 +145,89 @@ export const BASIS = {
 };
 
 // Fantasy points per game; never NaN (a bad split is ignored instead of poisoning totals).
-// "smart" weights season + recent form by sample size, and leans on projections /
-// last season early in the year.
 export function value(p, basis = 'smart') {
-  const v = rawValue(p, basis);
+  const v = basis === 'smart' ? smartParts(p).v : rawValue(p, basis);
   return Number.isFinite(v) ? v : 0;
 }
-function rawValue(p, basis) {
+const goodSplits = p => {
   const s = {};
   for (const [k, x] of Object.entries(p.stats || {})) if (Number.isFinite(x?.avg)) s[k] = x;
-  if (basis !== 'smart') {
-    return s[basis]?.avg ?? s.proj?.avg ?? s.season?.avg ?? s.prev?.avg ?? 0;
-  }
-  const parts = [];
-  const add = (k, w) => { if (s[k]?.avg != null && w > 0) parts.push([s[k].avg, w]); };
-  // Real games take over quickly: ~80% actual stats by 10 games played.
-  add('season', 0.5 * Math.min(1, (s.season?.gp || 0) / 10));
-  add('l15', 0.3 * Math.min(1, (s.l15?.gp || 0) / 6));
-  const left = Math.max(0.2, 1 - parts.reduce((a, [, w]) => a + w, 0));
-  add('proj', s.prev ? left * 0.6 : left);
-  add('prev', s.proj ? left * 0.4 : left);
-  const W = parts.reduce((a, [, w]) => a + w, 0);
-  return W ? parts.reduce((a, [v, w]) => a + v * w, 0) / W : 0;
+  return s;
+};
+function rawValue(p, basis) {
+  const s = goodSplits(p);
+  return s[basis]?.avg ?? s.proj?.avg ?? s.season?.avg ?? s.prev?.avg ?? 0;
 }
+
+// ---- Smart blend
+// Fantasy points per game = points per minute × expected minutes. Per-minute production
+// is steady, so it uses the bigger sample; minutes are what change with a role (a new
+// starter, a demotion, a minutes cap), so they lean hard on the latest games.
+//  - With a game log (each game's fantasy points and minutes): games cut short (under 45%
+//    of his usual minutes: an early injury, ejection or garbage-time cameo) are left out;
+//    per-minute nights beyond 3 robust SDs of his own norm are capped there (one freak
+//    80-point night doesn't move him, nor does one awful one); recent games count more
+//    (per minute: half-life 15 games; minutes: 6 games).
+//  - Without one: the same idea with ESPN's season / last-30 / last-15 day splits.
+//  - Early in the season ESPN's projection and last season fill in, fading as games pile
+//    up (worth ~5 games, never less than 8%).
+// Teammate injuries are handled by the usage model (usageCtx), measured against the
+// same recent window, so a player whose numbers are up because a star is out isn't
+// bumped twice, and dips when the star returns.
+const SHORT_GAME = 0.45, OUTLIER_SD = 3, HL_RATE = 15, HL_MIN = 6, PRIOR_GAMES = 5, PRIOR_FLOOR = 0.08;
+const smartMemo = new WeakMap();
+const median = xs => { const a = xs.slice().sort((x, y) => x - y), n = a.length; return n ? (n % 2 ? a[(n - 1) / 2] : (a[n / 2 - 1] + a[n / 2]) / 2) : 0; };
+export function smartParts(p) {
+  const key = p.stats || p;
+  const hit = smartMemo.get(key);
+  if (hit && hit.log === p.log) return hit.out;
+  const out = computeSmart(p);
+  smartMemo.set(key, { log: p.log, out });
+  return out;
+}
+function computeSmart(p) {
+  const s = goodSplits(p);
+  let act = null;
+  const log = (p.log || []).filter(g => g[2] > 0);
+  if (log.length >= 4) {
+    const medMin = median(log.map(g => g[2]));
+    const rep = log.filter(g => g[2] >= SHORT_GAME * medMin);
+    const rates = rep.map(g => g[1] / g[2]);
+    const medR = median(rates);
+    const sd = 1.4826 * median(rates.map(r => Math.abs(r - medR))) || Math.abs(medR) * 0.25 || 0.1;
+    const lo = medR - OUTLIER_SD * sd, hi = medR + OUTLIER_SD * sd;
+    let sr = 0, wr = 0, sm = 0, wm = 0, capped = 0;
+    rep.forEach((g, i) => {
+      const age = rep.length - 1 - i; // newest last
+      let r = g[1] / g[2];
+      if (r < lo || r > hi) { capped++; r = Math.min(hi, Math.max(lo, r)); }
+      const w1 = 0.5 ** (age / HL_RATE), w2 = 0.5 ** (age / HL_MIN);
+      sr += w1 * g[2] * r; wr += w1 * g[2];
+      sm += w2 * g[2]; wm += w2;
+    });
+    if (wr > 0 && wm > 0) act = { from: 'log', rate: sr / wr, min: sm / wm, n: rep.length, capped, short: log.length - rep.length };
+  }
+  if (!act && (s.season?.gp || 0) >= 1) {
+    const sp = [['season', 1, 0.3], ['l30', 0.5, 0.3], ['l15', 0.35, 0.4]].map(([k, wr, wm]) => [s[k], wr, wm]).filter(([x]) => x?.gp > 0);
+    if (sp.every(([x]) => x.min > 0)) {
+      // Overlapping splits on purpose: recent games end up counting more.
+      const R = sp.reduce((a, [x, w]) => a + w * x.gp, 0), M = sp.reduce((a, [, , w]) => a + w, 0);
+      act = { from: 'splits', rate: sp.reduce((a, [x, w]) => a + w * x.gp * (x.avg / x.min), 0) / R, min: sp.reduce((a, [x, , w]) => a + w * x.min, 0) / M, n: s.season.gp, capped: 0, short: 0 };
+    } else {
+      const parts = [[s.season?.avg, Math.min(1, s.season.gp / 10)], [s.l15?.avg, 0.6 * Math.min(1, (s.l15?.gp || 0) / 6)]].filter(([v, w]) => v != null && w > 0);
+      const W = parts.reduce((a, [, w]) => a + w, 0);
+      act = { from: 'avg', rate: null, min: null, v: parts.reduce((a, [v, w]) => a + v * w, 0) / W, n: s.season.gp, capped: 0, short: 0 };
+    }
+  }
+  if (act && act.v == null) act.v = act.rate * act.min;
+  const prior = s.proj?.avg != null && s.prev?.avg != null ? 0.6 * s.proj.avg + 0.4 * s.prev.avg : (s.proj?.avg ?? s.prev?.avg ?? null);
+  if (!act) return { v: prior ?? 0, from: 'prior', prior, wPrior: 1, min: s.proj?.min ?? s.prev?.min ?? null };
+  if (prior == null || !Number.isFinite(act.v)) return { ...act, prior: null, wPrior: 0 };
+  const wPrior = Math.max(PRIOR_FLOOR, PRIOR_GAMES / (act.n + PRIOR_GAMES));
+  return { ...act, actual: act.v, v: (1 - wPrior) * act.v + wPrior * prior, prior, wPrior };
+}
+// Minutes a player is expected to play in a game (for in-game projections), or null.
+export const expMinutes = p => { const x = smartParts(p); return x.min > 0 ? x.min : (p.stats?.season?.min > 0 ? p.stats.season.min : null); };
 
 export function spDate(m, sp) {
   const d = new Date(m.day1 + 'T12:00:00');
@@ -175,8 +247,14 @@ export const gameOn = (m, p, sp) => m.proTeams[p.proTeamId]?.games?.[sp] || null
 // ESPN's live score, so projections must not add them again.
 export const gameLeft = (m, p, sp, now = Date.now()) => {
   const g = gameOn(m, p, sp);
-  return !!g && !(sp === m.currentSP && g.start && g.start <= now);
+  if (!g) return false;
+  if (sp !== m.currentSP) return true;
+  const lv = liveGame(m, p.proTeamId);
+  if (lv) return lv.state === 'pre'; // a delayed tip still counts as not started
+  return !(g.start && g.start <= now);
 };
+// ESPN's live NBA scoreboard for today, by NBA team (see api.js addLiveGames).
+const liveGame = (m, proTeamId) => (m.live?.sp === m.currentSP ? m.live.games?.[proTeamId] || null : null);
 // Games a player is expected to play: not yet tipped off, and healthy by then.
 export const gamesIn = (m, p, sps) => sps.reduce((a, sp) => a + (gameLeft(m, p, sp) && availableOn(m, p, sp) ? 1 : 0), 0);
 export const remainingSps = (m, period = m.currentPeriod) => (m.periods[period] || []).filter(sp => sp >= m.currentSP);
@@ -249,6 +327,35 @@ export function fillLineup(players, slots, key = slots.join(',')) {
 // mid-slate depending on whose players were mid-game.
 const GAME_RUN_MS = 140 * 60e3;
 export const gameRest = (g, now = Date.now()) => (g?.start ? Math.max(0, Math.min(1, 1 - (now - g.start) / GAME_RUN_MS)) : 0);
+// Share of regulation still to play in a player's game today: from ESPN's live clock
+// (period + clock; overtime counts what's left of it), else from the time since tip.
+export function gameLeftShare(m, p, now = Date.now()) {
+  const lv = liveGame(m, p.proTeamId);
+  if (!lv) return { r: gameRest(gameOn(m, p, m.currentSP), now), lv: null };
+  if (lv.state === 'post' || lv.done) return { r: 0, lv };
+  if (lv.state !== 'in') return { r: 1, lv };
+  const secs = lv.period <= 4 ? (4 - lv.period) * 720 + lv.clock : lv.clock;
+  return { r: Math.max(0, Math.min(1, secs / 2880)), lv };
+}
+// The rest of a game underway for a starter locked into the lineup: his expected minutes
+// times the share of the game left, capped by the minutes he's already played, zero if he
+// hasn't checked in well into the game (not playing tonight), and shifted in a blowout
+// (starters sit late, the bench plays). Points = his per-game value × minutes left / usual
+// minutes. `frac` = share of a game still to play (for the matchup's uncertainty).
+export function livePart(m, p, v, now = Date.now()) {
+  const { r, lv } = gameLeftShare(m, p, now);
+  if (r <= 0) return { pts: 0, frac: 0 };
+  const E = expMinutes(p);
+  if (!E) return { pts: v * r, frac: r };
+  let rem = E * r;
+  const mp = p.today?.min;
+  if (mp != null) {
+    rem = Math.min(rem, Math.max(0, E * 1.2 - mp));
+    if (mp === 0 && r <= (E >= 24 ? 0.7 : 0.45)) rem = 0;
+  }
+  if (lv?.state === 'in' && r <= 0.3 && Math.abs(lv.margin || 0) >= 20) rem *= E >= 26 ? 0.45 : E < 18 ? 1.5 : 1;
+  return { pts: v * rem / E, frac: rem / E };
+}
 
 export function projectDays(m, roster, sps, basis, track = false, w = null) {
   const fills = openSpotFills(m, roster, sps, basis);
@@ -284,7 +391,7 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
       const g = x.games[sp];
       if (!g) continue;
       // Already tipped off: only a starter locked into the lineup still scores (the rest of his game).
-      const started = isToday && g.start && g.start <= now;
+      const started = isToday && !gameLeft(m, x.p, sp, now);
       if (started && !(x.p.slot != null && x.p.slot < 12)) continue;
       if (sp < x.join) continue; // assumed pickup not on the team yet
       if (sp < x.backSP) { if (track && !started) players.get(x.p).out++; continue; }
@@ -293,8 +400,8 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
       if (u && x.team) v *= usageMult(m, u, x.team, x.me, sp);
       if (x.star && x.games[sp - 1]) v *= REST_FACTOR;
       if (started) {
-        const rest = gameRest(g, now);
-        if (rest > 0) { live += v * rest; liveGames += rest; if (track) players.get(x.p).pts += v * rest; }
+        const rest = livePart(m, x.p, v, now);
+        if (rest.pts > 0) { live += rest.pts; liveGames += rest.frac; if (track) players.get(x.p).pts += rest.pts; }
         continue;
       }
       playing.push({ p: x.p, v });
@@ -411,8 +518,13 @@ const GAME_MS = 3 * 3600e3;
 export function rollWeek(m, now = Date.now()) {
   const id = m.currentPeriod, days = m.periods[id] || [], next = m.periods[id + 1];
   if (!days.length || !next?.length || m.currentSP !== days[days.length - 1]) return null;
-  const games = Object.values(m.proTeams).map(t => t.games?.[m.currentSP]).filter(Boolean);
-  if (games.some(g => !g.start || g.start + GAME_MS > now)) return null;
+  // Over = ESPN's live scoreboard says final, else tipped off 3+ hours ago.
+  for (const [id, t] of Object.entries(m.proTeams)) {
+    const g = t.games?.[m.currentSP];
+    if (!g) continue;
+    const lv = liveGame(m, +id);
+    if (lv ? !(lv.state === 'post' || lv.done) : (!g.start || g.start + GAME_MS > now)) return null;
+  }
   const team = tid => m.teams.find(t => t.id === tid);
   for (const x of m.matchups) {
     if (x.period !== id || !x.home || !x.away || (x.winner && x.winner !== 'UNDECIDED')) continue;

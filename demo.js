@@ -161,8 +161,33 @@ export function makeDemo() {
     teams[a - 1].moves.trades++; teams[b - 1].moves.trades++;
   }
 
+  // Minutes per split and game logs (separate RNG, so everything above stays the same).
+  // Each player gets a usual minutes load, a few games cut short, the odd freak night, and
+  // some players a recent role change, so the smart blend has something to chew on.
+  let seed3 = 7;
+  const r3 = () => ((seed3 = (seed3 * 1664525 + 1013904223) >>> 0) / 4294967296);
+  let logStart = Infinity;
+  for (const p of [...teams.flatMap(t => t.roster), ...freeAgents]) {
+    const avg = p.stats.season.avg, gp = p.stats.season.gp;
+    const M = Math.max(10, Math.min(37, 10 + avg * 0.55));
+    const role = r3() < 0.15 ? (r3() < 0.5 ? 1.25 : 0.75) : 1; // minutes lately vs before
+    const teamGames = Object.keys(proTeams[p.proTeamId].games).map(Number).filter(sp => sp < currentSP).sort((a, b) => a - b);
+    const played = teamGames.filter(() => r3() < gp / Math.max(1, teamGames.length)).slice(-20);
+    p.log = played.map((sp, i) => {
+      const recent = i >= played.length - 6;
+      let min = Math.min(40, M * (recent ? role : 1)) * (0.88 + 0.24 * r3());
+      if (r3() < 0.04) min *= 0.3; // left early
+      let pts = (avg / M) * min * (0.75 + 0.5 * r3());
+      if (r3() < 0.03) pts *= 2.1; // freak night
+      return [sp, Math.round(pts * 10) / 10, Math.round(Math.min(48, min) * 10) / 10];
+    });
+    if (p.log.length) logStart = Math.min(logStart, p.log[0][0]);
+    p.logChecked = true;
+    for (const k of ['season', 'l30', 'l15', 'l7']) if (p.stats[k]) p.stats[k].min = Math.round(Math.min(40, M * (k === 'season' ? 1 : role)) * 10) / 10;
+  }
+
   return {
-    demo: true, leagueId: 'demo', season: 2027, name: 'Demo League',
+    demo: true, leagueId: 'demo', season: 2027, name: 'Demo League', logStart: Number.isFinite(logStart) ? logStart : null,
     currentSP, currentPeriod, regularPeriods: REG, playoffTeamCount: 6,
     periods, starters: 10, slotCounts: { 0: 1, 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 11: 3, 12: 3, 13: 1 },
     acqLimit: 4, day1: d1.toLocaleDateString('en-CA'),

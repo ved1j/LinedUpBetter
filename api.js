@@ -15,7 +15,7 @@ export const SLOT = {
 };
 const POS = { 1: 'PG', 2: 'SG', 3: 'SF', 4: 'PF', 5: 'C' };
 const SPLIT = { 0: 'season', 1: 'l7', 2: 'l15', 3: 'l30' };
-const GP_STAT = '42';
+const GP_STAT = '42', MIN_STAT = '40';
 export const STAT_NAMES = {
   0: 'PTS', 1: 'BLK', 2: 'STL', 3: 'AST', 4: 'OREB', 5: 'DREB', 6: 'REB', 7: 'EJ', 8: 'FF', 9: 'PF',
   10: 'TF', 11: 'TO', 12: 'DQ', 13: 'FGM', 14: 'FGA', 15: 'FTM', 16: 'FTA', 17: '3PM', 18: '3PA',
@@ -72,7 +72,8 @@ export async function fetchPlayerNews(playerId, limit = 4) {
   return [...items.filter(x => x.type === 'Rotowire'), ...items.filter(x => x.type !== 'Rotowire')].slice(0, limit);
 }
 
-export async function loadLeague({ leagueId, season }) {
+// opts.logs: game logs from an earlier load (see addGameLogs) to reuse instead of refetching.
+export async function loadLeague({ leagueId, season }, opts = {}) {
   season = +season;
   const leagueUrl = `${BASE}/${season}/segments/0/leagues/${leagueId}`;
   const faFilter = {
@@ -90,7 +91,8 @@ export async function loadLeague({ leagueId, season }) {
     getJSON(`${leagueUrl}?view=kona_player_info`, faFilter),
   ]);
   const model = normalize(league, pro, fa, season, leagueId);
-  await Promise.all([addInjuryReturns(model, leagueUrl), addMarketData(model, leagueUrl), applyTodaysLineups(model, leagueUrl)]);
+  await Promise.all([addInjuryReturns(model, leagueUrl), addMarketData(model, leagueUrl), applyTodaysLineups(model, leagueUrl), addLiveGames(model)]);
+  await addGameLogs(model, leagueUrl, opts.logs || null);
   return model;
 }
 
@@ -104,10 +106,93 @@ async function applyTodaysLineups(model, leagueUrl) {
       if (!team) continue;
       const slotOf = new Map((t.roster?.entries || []).map(e => [e.playerId, e.lineupSlotId]));
       for (const p of team.roster) if (slotOf.has(p.id)) p.slot = slotOf.get(p.id);
+      // Today's box score so far (minutes and fantasy points), for in-game projections.
+      for (const e of t.roster?.entries || []) {
+        const p = team.roster.find(x => x.id === e.playerId);
+        const st = (e.playerPoolEntry?.player?.stats || []).find(s => s.statSplitTypeId === 5 && s.statSourceId === 0 && s.scoringPeriodId === model.currentSP);
+        if (!p || !st) continue;
+        const min = Number(st.stats?.[MIN_STAT]);
+        p.today = { min: Number.isFinite(min) ? min : 0, pts: Number.isFinite(st.appliedTotal) ? st.appliedTotal : null };
+      }
     }
     model.lineupDay = model.currentSP;
   } catch (e) {
     console.warn("Couldn't load today's lineups; using the default roster view", e);
+  }
+}
+
+// Game logs: each game's fantasy points and minutes this season, from ESPN's player
+// card, for every rostered player and the top free agents. The smart blend uses them for
+// recent minutes, outlier games and games cut short. Optional: without them it uses the
+// split averages. Shape: logs[playerId] = [[scoringPeriodId, points, minutes], ...].
+const LOG_PERIODS = 40;
+async function addGameLogs(model, leagueUrl, cached) {
+  const players = [...model.teams.flatMap(t => t.roster), ...model.freeAgents.slice(0, 80)];
+  let logs = cached?.logs || null, start = cached?.start || null;
+  if (!logs) {
+    logs = {};
+    const ids = [...new Set(players.map(p => p.id))];
+    const ptsOf = new Map(model.scoring.map(x => [String(x.statId), x.points]));
+    try {
+      for (let i = 0; i < ids.length; i += 80) {
+        const chunk = ids.slice(i, i + 80);
+        const data = await getJSON(`${leagueUrl}?view=kona_playercard`, {
+          players: { filterIds: { value: chunk }, limit: chunk.length, filterStatsForTopScoringPeriodIds: { value: LOG_PERIODS, additionalValue: [`00${model.season}`] } },
+        });
+        for (const e of data.players || []) {
+          const pl = e.player;
+          if (!pl) continue;
+          const games = [];
+          for (const s of pl.stats || []) {
+            if (s.statSplitTypeId !== 5 || s.statSourceId !== 0 || s.seasonId !== model.season || !(s.scoringPeriodId < model.currentSP)) continue;
+            const min = Number(s.stats?.[MIN_STAT]);
+            if (!(min > 0)) continue;
+            let fp = !model.pointsEstimate && Number.isFinite(s.appliedTotal) ? s.appliedTotal : null;
+            if (fp == null) { fp = 0; for (const [k, raw] of Object.entries(s.stats || {})) { const v = Number(raw); if (ptsOf.has(k) && Number.isFinite(v)) fp += ptsOf.get(k) * v; } }
+            games.push([s.scoringPeriodId, Math.round(fp * 10) / 10, Math.round(min * 10) / 10]);
+          }
+          if (games.length) logs[pl.id] = games.sort((a, b) => a[0] - b[0]);
+        }
+      }
+      const firsts = Object.values(logs).map(g => g[0][0]);
+      start = firsts.length ? Math.min(...firsts) : null;
+    } catch (e) {
+      console.warn('Game logs unavailable', e);
+      logs = {}; start = null;
+    }
+  }
+  if (!start) return;
+  for (const p of players) { p.log = logs[p.id] || null; p.logChecked = true; }
+  model.logStart = start;
+  model.gameLogs = { logs, start, at: cached?.at || Date.now(), fresh: !cached };
+}
+
+// Live NBA games today from ESPN's public scoreboard: state (pre / in / post), period,
+// clock and score margin by NBA team, for in-game projections and the week rollover.
+// Only fetched while a game is on; optional.
+async function addLiveGames(model) {
+  const now = Date.now();
+  const today = Object.values(model.proTeams).map(t => t.games?.[model.currentSP]).filter(Boolean);
+  if (!today.some(g => g.start && g.start <= now + 10 * 60e3 && g.start + 5 * 3600e3 > now)) return;
+  try {
+    const ymd = shiftISO(model.day1, model.currentSP - 1).replace(/-/g, '');
+    const res = await fetch(`https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=${ymd}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const games = {};
+    for (const ev of data.events || []) {
+      const c = ev.competitions?.[0], st = c?.status || ev.status || {};
+      const [a, b] = c?.competitors || [];
+      const ia = +a?.team?.id, ib = +b?.team?.id;
+      // Same team ids as fantasy; only trust a pairing our own schedule agrees with.
+      if (!ia || !ib || model.proTeams[ia]?.games?.[model.currentSP]?.opp !== ib) continue;
+      const base = { state: st.type?.state || null, done: !!st.type?.completed, period: +st.period || 0, clock: +st.clock || 0 };
+      games[ia] = { ...base, margin: (+a.score || 0) - (+b.score || 0) };
+      games[ib] = { ...base, margin: (+b.score || 0) - (+a.score || 0) };
+    }
+    if (Object.keys(games).length) model.live = { at: now, sp: model.currentSP, games };
+  } catch (e) {
+    console.warn('Live NBA scoreboard unavailable', e);
   }
 }
 
@@ -390,7 +475,8 @@ function normPlayer(p, { slot = null, status = null, season, pts, acqType = null
     if (avg == null || !Number.isFinite(avg)) avg = Number.isFinite(s.appliedAverage) ? s.appliedAverage : null;
     if (avg == null && Number.isFinite(s.appliedTotal) && gp) avg = s.appliedTotal / gp;
     if (avg == null || (key !== 'proj' && !gp && !avg)) continue;
-    stats[key] = { avg: Math.round(avg * 10) / 10, gp };
+    const min = Number(s.averageStats?.[MIN_STAT]);
+    stats[key] = { avg: Math.round(avg * 10) / 10, gp, min: Number.isFinite(min) && min > 0 ? Math.round(min * 10) / 10 : null };
   }
   return {
     id: p.id,

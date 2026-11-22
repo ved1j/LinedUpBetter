@@ -18,7 +18,8 @@ const full = new URLSearchParams(location.search).has('full') || !isExt;
 document.body.classList.toggle('full', full);
 
 const defaultSeason = () => { const d = new Date(); return d.getMonth() >= 7 ? d.getFullYear() + 1 : d.getFullYear(); };
-const CACHE_MS = 60 * 1000; // short: live scores and lineup changes on ESPN show up quickly
+const CACHE_MS = 60 * 1000;
+const LOGS_MS = 3 * 3600 * 1000; // short: live scores and lineup changes on ESPN show up quickly
 const TABS = [['overview', 'Overview'], ['roster', 'Roster'], ['matchups', 'Matchups'], ['slate', 'Slate'], ['waivers', 'Waivers'], ['players', 'Players'], ['trade', 'Trade'], ['injuries', 'Injuries'], ['playoffs', 'Playoffs'], ['league', 'League'], ['fun', 'Fun'], ['watchlist', 'Watchlist'], ['settings', 'Settings']];
 
 const state = {
@@ -194,7 +195,7 @@ async function load(force = false) {
     let model;
     if (s.demo) model = makeDemo();
     else {
-      const key = `cache:v10:${s.leagueId}:${s.season}`; // bump when the parser changes
+      const key = `cache:v11:${s.leagueId}:${s.season}`; // bump when the parser changes
       const c = force ? null : await store.get(key);
       if (c && Date.now() - c.at < CACHE_MS) model = c.model;
       else {
@@ -202,11 +203,15 @@ async function load(force = false) {
         if (isExt && chrome.scripting && !s.espnS2) {
           try { espnTab = await getEspnTab(); } catch (e) { console.warn('No ESPN tab', e); }
         }
+        // Game logs only change once a day: reuse them for 3 hours.
+        const logKey = `logs:v1:${s.leagueId}:${s.season}`;
+        const lc = await store.get(logKey);
+        const opts = { logs: lc && Date.now() - lc.at < LOGS_MS ? lc : null };
         try {
           if (espnTab) {
             setTransport(tabTransport(espnTab.id));
             try {
-              model = await loadLeague(s);
+              model = await loadLeague(s, opts);
             } catch (e) {
               if (e.kind === 'auth') {
                 e.message = "ESPN says you're not signed in, or this account isn't in the league. Sign in on fantasy.espn.com with the account that's in the league, then refresh.";
@@ -222,7 +227,7 @@ async function load(force = false) {
         }
         const authed = model ? true : await attachEspnAuth();
         if (!model) try {
-          model = await loadLeague(s);
+          model = await loadLeague(s, opts);
         } catch (e) {
           if (e.kind === 'auth' && !authed) {
             const d = state.authDiag || {};
@@ -232,6 +237,8 @@ async function load(force = false) {
           throw e;
         }
         model.fetchedAt = Date.now();
+        if (model.gameLogs?.fresh) await store.set(logKey, { at: model.gameLogs.at, logs: model.gameLogs.logs, start: model.gameLogs.start });
+        delete model.gameLogs;
         await store.set(key, { at: Date.now(), model });
       }
     }
@@ -2033,6 +2040,26 @@ function vWorth(p, ownerId) {
     <span>${label}</span><b class="${pts > 0 ? 'up' : 'muted'}">${signed(pts)}</b><small>pts rest of season</small></div>`;
 }
 
+// How the smart blend got a player's number, in one line (player panel).
+function vSmart(p) {
+  if (state.settings.basis !== 'smart') return '';
+  const x = A.smartParts(p);
+  const bits = [];
+  const own = x.actual ?? x.v;
+  if (x.rate != null && x.min != null) bits.push(`<b>${f1(x.v)}</b> FP/G. His games: ${x.rate.toFixed(2)} FP a minute × ${f1(x.min)} minutes = ${f1(own)}${x.from === 'log' ? ' (latest games weigh most)' : ''}`);
+  else bits.push(`<b>${f1(x.v)}</b> FP/G`);
+  if (x.from === 'log') {
+    bits.push(`from ${x.n} game${x.n === 1 ? '' : 's'} in his log`);
+    if (x.short) bits.push(`${x.short} cut short left out`);
+    if (x.capped) bits.push(`${x.capped} freak night${x.capped > 1 ? 's' : ''} capped`);
+  } else if (x.from === 'splits') bits.push('from season / last 30 / last 15 averages (no game log)');
+  else if (x.from === 'avg') bits.push('from season and last-15 averages (no minutes data)');
+  else bits.push('ESPN projection and last season (no games yet)');
+  if (x.wPrior > 0 && x.from !== 'prior') bits.push(`blended with ESPN projection / last season (${f1(x.prior)}) at ${Math.round(x.wPrior * 100)}%, which fades as games pile up`);
+  const today = p.today && (p.today.min > 0 || p.today.pts) ? `<br><span class="muted">Today so far: ${f1(p.today.pts ?? 0)} FP in ${Math.round(p.today.min || 0)} min.</span>` : '';
+  return `<p class="small smartline"><span class="rk-label" style="display:inline;margin-right:6px">Smart blend</span>${bits.join(' · ')}.${today}</p>`;
+}
+
 function vDrawer() {
   const hit = state.index.get(state.openPlayer);
   if (!hit) return '';
@@ -2066,6 +2093,7 @@ function vDrawer() {
       <div><span class="k">Games left</span><span class="v">${A.gamesIn(m, p, state.an.rem)}</span></div>
       <div><span class="k">Playoff G</span><span class="v">${A.gamesIn(m, p, po)}</span></div>
     </div>
+    ${vSmart(p)}
     <table><thead><tr><th>Split</th><th class="num">Avg FP</th><th class="num">GP</th></tr></thead><tbody>
       ${row('season', 'Season')}${row('l7', 'Last 7')}${row('l15', 'Last 15')}${row('l30', 'Last 30')}${row('proj', 'ESPN projection')}${row('prev', 'Last season')}
     </tbody></table>
