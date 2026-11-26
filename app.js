@@ -259,6 +259,14 @@ async function load(force = false) {
     for (const [id, n] of Object.entries(state.pnotes)) if (n.hidden) { state.pnotes[id] = { ...n, ban: true }; delete state.pnotes[id].hidden; migrated = true; }
     if (migrated) await savePNotes();
     state.model = model;
+    // Fit the smart blend to this league's own game logs (keeps the defaults without them).
+    // The fit only changes when the logs do, so it's saved and reused until then.
+    const logPlayers = new Set([...model.teams.flatMap(t => t.roster), ...model.freeAgents].filter(p => p.log?.length).map(p => p.id)).size;
+    const tuneKey = `${model.logStart}:${model.currentSP}:${logPlayers}`;
+    const saved = s.demo ? null : await store.get(`tune:${leagueKey()}`);
+    state.tune = saved?.key === tuneKey ? saved.tune : A.tuneSmart(model);
+    if (!s.demo && saved?.key !== tuneKey) await store.set(`tune:${leagueKey()}`, { key: tuneKey, tune: state.tune });
+    A.setSmartParams(state.tune?.params);
     reanalyze();
     if (state.tab === 'settings' && !state.stayOnSettings) state.tab = 'overview';
   } catch (e) {
@@ -295,7 +303,7 @@ function reanalyze() {
   const m = state.model;
   if (!m) { state.an = null; return; }
   m.myTeamId = state.viewId;
-  A.setAdjustments({ usage: adjustOn(), rest: adjustOn(), playoffs: playoffsOn() });
+  A.setAdjustments({ usage: adjustOn(), rest: adjustOn(), opp: adjustOn(), playoffs: playoffsOn() });
   A.setFocus(state.viewId, focusList());
   // Players you've X'd out never show up in waiver suggestions, streaming plans or stash
   // lists (but still count as teammates for usage and as trade fill-ins).
@@ -1398,6 +1406,12 @@ function vTargets() {
   return `<section class="card"><h3>Targets <span class="r muted small">who'd add the most to your lineup, before what you give up</span></h3>${rows || '<p class="muted">Nobody on another roster beats your current lineup.</p>'}</section>`;
 }
 
+// "· soft defense +5%" for an opponent that moves projections noticeably.
+function oppTip(opp) {
+  const x = A.oppFactor(state.model, opp);
+  return Math.abs(x - 1) >= 0.02 ? ` · ${x > 1 ? 'soft' : 'tough'} defense ${x > 1 ? '+' : '−'}${Math.round(Math.abs(x - 1) * 100)}%` : '';
+}
+
 // One player's game on one day, for player-by-day grids: opponent (@ = road), back-to-back
 // dot, and status from a lineup plan (sp → Set of starter ids): outlined = starts, faded =
 // sits (lineup full), red = injured. Today's games that already tipped off show who's
@@ -1409,7 +1423,7 @@ function gameChip(p, sp, plan) {
   if (!g) return `<td class="day ${past ? 'past' : ''}"></td>`;
   const opp = m.proTeams[g.opp]?.abbrev || PRO_ABBR[g.opp] || '';
   const b2b = A.isB2B(m, p, sp);
-  let st = '', tip = `${g.home ? 'vs' : '@'} ${opp}`;
+  let st = '', tip = `${g.home ? 'vs' : '@'} ${opp}${oppTip(g.opp)}`;
   if (sp === m.currentSP && !A.gameLeft(m, p, sp)) {
     if (p.slot != null && p.slot < 12) { st = 'st'; tip += ' · started (locked in)'; } else tip += ' · tipped off on the bench';
   } else if (plan?.[sp] && A.gameLeft(m, p, sp)) {
@@ -1916,7 +1930,7 @@ function vNbaWeek(s, groups) {
     if (!g) return `<td class="day ${live(sp) ? '' : 'past'}"></td>`;
     const opp = m.proTeams[g.opp]?.abbrev || PRO_ABBR[g.opp] || '';
     const b2b = !!t.games[sp - 1], fill = live(sp) && open[sp] > 0;
-    return `<td class="day ${live(sp) ? '' : 'past'}"><span class="gm ${g.home ? 'home' : ''} ${b2b ? 'b2b' : ''} ${fill ? 'fill' : ''}" title="${g.home ? 'vs' : '@'} ${esc(opp)}${fill ? ' · a night you have an empty lineup slot' : ''}${b2b ? ' · back-to-back' : ''}">${g.home ? '' : '@'}${esc(opp)}</span></td>`;
+    return `<td class="day ${live(sp) ? '' : 'past'}"><span class="gm ${g.home ? 'home' : ''} ${b2b ? 'b2b' : ''} ${fill ? 'fill' : ''}" title="${g.home ? 'vs' : '@'} ${esc(opp)}${oppTip(g.opp)}${fill ? ' · a night you have an empty lineup slot' : ''}${b2b ? ' · back-to-back' : ''}">${g.home ? '' : '@'}${esc(opp)}</span></td>`;
   };
   const body = rows.map(r => `<tr class="${mine[r.id] ? 'mine' : ''}">
       <td><b>${esc(r.t.abbrev)}</b> <span class="small muted">${esc(r.t.name || '')}</span></td>
@@ -2056,6 +2070,7 @@ function vSmart(p) {
   else if (x.from === 'avg') bits.push('from season and last-15 averages (no minutes data)');
   else bits.push('ESPN projection and last season (no games yet)');
   if (x.wPrior > 0 && x.from !== 'prior') bits.push(`blended with ESPN projection / last season (${f1(x.prior)}) at ${Math.round(x.wPrior * 100)}%, which fades as games pile up`);
+  if (x.from === 'log') bits.push(`game to game he swings about ±${Math.round(x.cv * 100)}% (${x.cv > 0.42 ? 'boom or bust' : x.cv < 0.3 ? 'steady' : 'typical'}), which widens or narrows win odds`);
   const today = p.today && (p.today.min > 0 || p.today.pts) ? `<br><span class="muted">Today so far: ${f1(p.today.pts ?? 0)} FP in ${Math.round(p.today.min || 0)} min.</span>` : '';
   return `<p class="small smartline"><span class="rk-label" style="display:inline;margin-right:6px">Smart blend</span>${bits.join(' · ')}.${today}</p>`;
 }
@@ -2105,6 +2120,23 @@ function vDrawer() {
   </aside>`;
 }
 
+// How good the smart blend is on this league's own games, what it was tuned to, and the
+// softest / toughest defenses it found.
+function vAccuracy() {
+  const m = state.model, tn = state.tune;
+  const f = A.oppFactors(m);
+  const teams = Object.entries(f).map(([id, x]) => ({ ab: m.proTeams[id]?.abbrev || PRO_ABBR[id] || id, x })).filter(t => Math.abs(t.x - 1) >= 0.01).sort((a, b) => b.x - a.x);
+  const pctF = x => `${x > 1 ? '+' : '−'}${Math.round(Math.abs(x - 1) * 100)}%`;
+  const opp = teams.length ? `<p class="small" style="margin:10px 0 0"><b>Opponent defense</b> (fantasy points allowed vs each player's norm): softest ${teams.slice(0, 3).map(t => `${esc(t.ab)} <span class="up">${pctF(t.x)}</span>`).join(', ')}; toughest ${teams.slice(-3).reverse().map(t => `${esc(t.ab)} <span class="down">${pctF(t.x)}</span>`).join(', ')}.</p>` : '';
+  if (!tn) return `<section class="card"><h3>Projection accuracy</h3><p class="muted small" style="margin:0">The accuracy check and tuning need game logs (300+ games). They aren't available yet, so the smart blend uses its default settings.</p>${opp}</section>`;
+  const better = (tn.plain - tn.smart) / tn.plain;
+  const p = tn.params;
+  return `<section class="card"><h3>Projection accuracy <span class="r muted small">your league's own games</span></h3>
+    <p class="small" style="margin:0">Replaying the last ${tn.n.toLocaleString()} games of ${tn.players} players, predicting each from only the games before it, the smart blend missed by <b>${f1(tn.smart)}</b> fantasy points a game on average, vs ${f1(tn.plain)} for a plain average of the same games and ${f1(tn.last5)} for the last 5 games${better > 0.005 ? `: <b class="up">${Math.round(better * 100)}% closer</b>` : ''}. Measured on games the tuning never saw.</p>
+    <p class="muted small" style="margin:8px 0 0">Tuned to your league: minutes lean on about the last ${p.hlMin} games, points per minute on the last ${p.hlRate}, and nights beyond ${p.outlierSd} SDs of a player's norm are capped. Games under 45% of a player's usual minutes are left out as cut short. Refits every time game logs refresh (every 3 hours).</p>
+    ${opp}</section>`;
+}
+
 function vSettings() {
   const s = state.settings;
   const m = state.model;
@@ -2126,11 +2158,12 @@ function vSettings() {
     </div></section>
     <section class="card"><h3>Projections</h3>
       <label class="toggle"><input type="checkbox" data-act="adjust" ${adjustOn() ? 'checked' : ''}>
-        <span><b>Adjust for teammate injuries and back-to-back rest</b><br><span class="muted small">When a regular is out, teammates absorb part of their production (and lose it when a starter returns from a long absence). Stars get −5% on the second night of back-to-backs. Turn off for raw averages × games.</span></span></label>
+        <span><b>Adjust for teammate injuries, back-to-back rest and opponent defense</b><br><span class="muted small">When a regular is out, teammates absorb part of their production (and lose it when a starter returns from a long absence). Stars get −5% on the second night of back-to-backs. Each game is nudged (up to ±8%) by how much fantasy production that NBA opponent gives up, from your league's game logs. Turn off for raw averages × games.</span></span></label>
       <label class="toggle"><input type="checkbox" data-act="playoffs" ${playoffsOn() ? 'checked' : ''}>
         <span><b>Count the fantasy playoffs</b><br><span class="muted small">On: everything season-long (trades, the finder, waiver ROS gains, player worth, rankings, injury discounts, needs) covers the rest of the regular season plus the playoff rounds. Off: regular season only, and playoff weeks count for nothing anywhere.</span></span></label>
       <p class="muted small" style="margin:10px 0 0">Bye weeks never count: a week you have no matchup (a regular-season bye, a first-round playoff bye, or rounds after you're out) is ignored everywhere, so a player's games that week add nothing. Before the bracket is set, round 1 counts at your chance of <i>not</i> getting a bye, from the playoff-odds simulation. Focus matchups (Matchups tab) work the same way: pick the games you care about and every other week counts for nothing.</p>
     </section>
+    ${m ? vAccuracy() : ''}
     <details class="card adv"><summary><h3>Advanced: manual ESPN login <span class="r">only if your league still won't load</span></h3></summary>
       <div class="form">
         <label>espn_s2<input id="f-s2" type="password" autocomplete="off" spellcheck="false" placeholder="long value starting with AE…" value="${esc(s.espnS2 || '')}"></label>

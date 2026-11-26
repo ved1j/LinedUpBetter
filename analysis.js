@@ -24,7 +24,7 @@ const dtdFactor = (m, p, sp) => (isDTD(p) && (m.periods[m.currentPeriod] || []).
 // is spread over the team in proportion to each player's own (one star out ≈ +10–13%
 // for teammates), capped at ±30%.
 // Back-to-back rest: stars (35+ Proj/G) sometimes sit the second night, so -5% there.
-export const adjustments = { usage: true, rest: true, playoffs: true };
+export const adjustments = { usage: true, rest: true, opp: true, playoffs: true };
 export const setAdjustments = o => Object.assign(adjustments, o);
 
 // ---- Focus matchups
@@ -117,7 +117,7 @@ export function usageFactor(m, p, sp, basis) {
   return usageMult(m, u, p.proTeamId, u.own.get(p.id), sp);
 }
 const restFactor = (m, p, sp, v) => (adjustments.rest && v >= REST_STAR && isB2B(m, p, sp) ? REST_FACTOR : 1);
-export const dayFactor = (m, p, sp, basis, v) => usageFactor(m, p, sp, basis) * restFactor(m, p, sp, v);
+export const dayFactor = (m, p, sp, basis, v) => usageFactor(m, p, sp, basis) * restFactor(m, p, sp, v) * oppFactor(m, gameOn(m, p, sp)?.opp);
 
 // Which teammates explain a usage change on a day: regulars out, or players back after
 // missing a lot of games.
@@ -174,38 +174,59 @@ function rawValue(p, basis) {
 // Teammate injuries are handled by the usage model (usageCtx), measured against the
 // same recent window, so a player whose numbers are up because a star is out isn't
 // bumped twice, and dips when the star returns.
-const SHORT_GAME = 0.45, OUTLIER_SD = 3, HL_RATE = 15, HL_MIN = 6, PRIOR_GAMES = 5, PRIOR_FLOOR = 0.08;
+const SHORT_GAME = 0.45, PRIOR_GAMES = 5, PRIOR_FLOOR = 0.08;
+// Half-lives (in games) and the outlier cap. These are the defaults; tuneSmart() refits
+// them to a league's own game logs and setSmartParams() applies the result.
+const SMART_DEFAULTS = { hlRate: 15, hlMin: 6, outlierSd: 3 };
+export const smartCfg = { ...SMART_DEFAULTS, v: 0 };
+export function setSmartParams(p) { Object.assign(smartCfg, SMART_DEFAULTS, p || {}); smartCfg.v++; }
+// Game-to-game volatility: a typical player's single-game fantasy points vary by ~36% of
+// his average; a player's own spread (from his log) is shrunk toward that (~8 games' worth).
+const DEF_CV = 0.36, CV_GAMES = 8;
 const smartMemo = new WeakMap();
 const median = xs => { const a = xs.slice().sort((x, y) => x - y), n = a.length; return n ? (n % 2 ? a[(n - 1) / 2] : (a[n / 2 - 1] + a[n / 2]) / 2) : 0; };
 export function smartParts(p) {
   const key = p.stats || p;
   const hit = smartMemo.get(key);
-  if (hit && hit.log === p.log) return hit.out;
+  if (hit && hit.log === p.log && hit.v === smartCfg.v) return hit.out;
   const out = computeSmart(p);
-  smartMemo.set(key, { log: p.log, out });
+  smartMemo.set(key, { log: p.log, v: smartCfg.v, out });
   return out;
+}
+// Points per minute × minutes from a game log ([[day, points, minutes], ...], oldest
+// first), with the cut-short / outlier / recency rules described above. Also the game-to-
+// game spread (coefficient of variation) of his normal games. Null with under 4 games.
+function logEstimate(log, cfg = smartCfg) {
+  const games = (log || []).filter(g => g[2] > 0);
+  if (games.length < 4) return null;
+  const medMin = median(games.map(g => g[2]));
+  const rep = games.filter(g => g[2] >= SHORT_GAME * medMin);
+  if (rep.length < 3) return null;
+  const rates = rep.map(g => g[1] / g[2]);
+  const medR = median(rates);
+  const sd = 1.4826 * median(rates.map(r => Math.abs(r - medR))) || Math.abs(medR) * 0.25 || 0.1;
+  const lo = medR - cfg.outlierSd * sd, hi = medR + cfg.outlierSd * sd;
+  let sr = 0, wr = 0, sm = 0, wm = 0, capped = 0;
+  rep.forEach((g, i) => {
+    const age = rep.length - 1 - i; // newest last
+    let r = g[1] / g[2];
+    if (r < lo || r > hi) { capped++; r = Math.min(hi, Math.max(lo, r)); }
+    const w1 = 0.5 ** (age / cfg.hlRate), w2 = 0.5 ** (age / cfg.hlMin);
+    sr += w1 * g[2] * r; wr += w1 * g[2];
+    sm += w2 * g[2]; wm += w2;
+  });
+  if (!(wr > 0 && wm > 0)) return null;
+  const fps = rep.map(g => g[1]), mean = fps.reduce((a, b) => a + b, 0) / fps.length;
+  const spread = Math.sqrt(fps.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, fps.length - 1));
+  return { rate: sr / wr, min: sm / wm, n: rep.length, capped, short: games.length - rep.length, cv: mean > 0 ? spread / mean : null };
 }
 function computeSmart(p) {
   const s = goodSplits(p);
   let act = null;
-  const log = (p.log || []).filter(g => g[2] > 0);
-  if (log.length >= 4) {
-    const medMin = median(log.map(g => g[2]));
-    const rep = log.filter(g => g[2] >= SHORT_GAME * medMin);
-    const rates = rep.map(g => g[1] / g[2]);
-    const medR = median(rates);
-    const sd = 1.4826 * median(rates.map(r => Math.abs(r - medR))) || Math.abs(medR) * 0.25 || 0.1;
-    const lo = medR - OUTLIER_SD * sd, hi = medR + OUTLIER_SD * sd;
-    let sr = 0, wr = 0, sm = 0, wm = 0, capped = 0;
-    rep.forEach((g, i) => {
-      const age = rep.length - 1 - i; // newest last
-      let r = g[1] / g[2];
-      if (r < lo || r > hi) { capped++; r = Math.min(hi, Math.max(lo, r)); }
-      const w1 = 0.5 ** (age / HL_RATE), w2 = 0.5 ** (age / HL_MIN);
-      sr += w1 * g[2] * r; wr += w1 * g[2];
-      sm += w2 * g[2]; wm += w2;
-    });
-    if (wr > 0 && wm > 0) act = { from: 'log', rate: sr / wr, min: sm / wm, n: rep.length, capped, short: log.length - rep.length };
+  const est = logEstimate(p.log);
+  if (est) {
+    const cv = est.cv == null ? DEF_CV : (est.n * est.cv + CV_GAMES * DEF_CV) / (est.n + CV_GAMES);
+    act = { from: 'log', rate: est.rate, min: est.min, n: est.n, capped: est.capped, short: est.short, cv };
   }
   if (!act && (s.season?.gp || 0) >= 1) {
     const sp = [['season', 1, 0.3], ['l30', 0.5, 0.3], ['l15', 0.35, 0.4]].map(([k, wr, wm]) => [s[k], wr, wm]).filter(([x]) => x?.gp > 0);
@@ -220,12 +241,89 @@ function computeSmart(p) {
     }
   }
   if (act && act.v == null) act.v = act.rate * act.min;
+  if (act && act.cv == null) act.cv = DEF_CV;
   const prior = s.proj?.avg != null && s.prev?.avg != null ? 0.6 * s.proj.avg + 0.4 * s.prev.avg : (s.proj?.avg ?? s.prev?.avg ?? null);
-  if (!act) return { v: prior ?? 0, from: 'prior', prior, wPrior: 1, min: s.proj?.min ?? s.prev?.min ?? null };
+  if (!act) return { v: prior ?? 0, from: 'prior', prior, wPrior: 1, min: s.proj?.min ?? s.prev?.min ?? null, cv: DEF_CV };
   if (prior == null || !Number.isFinite(act.v)) return { ...act, prior: null, wPrior: 0 };
   const wPrior = Math.max(PRIOR_FLOOR, PRIOR_GAMES / (act.n + PRIOR_GAMES));
   return { ...act, actual: act.v, v: (1 - wPrior) * act.v + wPrior * prior, prior, wPrior };
 }
+// A player's game-to-game spread as a share of his average (for win odds).
+export const volOf = p => smartParts(p).cv ?? DEF_CV;
+
+// ---- Self-tuning
+// Replays the league's own game logs: for each player's last few normal games, predict
+// that game from only the games before it, and score a setting by the average miss in
+// fantasy points. A small grid of half-lives and outlier caps is fitted on half the players
+// and checked on the other half (and the other way round), so the accuracy reported is
+// on games the setting never saw. Needs 300+ games, else the defaults stay.
+const TUNE_GRID = [];
+for (const hlRate of [8, 15, 30]) for (const hlMin of [3, 6, 12]) for (const outlierSd of [2.5, 3, 4]) TUNE_GRID.push({ hlRate, hlMin, outlierSd });
+export function tuneSmart(m) {
+  const byId = new Map();
+  for (const p of [...m.teams.flatMap(t => t.roster), ...(m.poolFAs || m.freeAgents || [])]) if (p.log?.length) byId.set(p.id, p.log.filter(g => g[2] > 0));
+  const folds = [[], []];
+  [...byId.values()].filter(l => l.length >= 9).forEach((log, i) => {
+    const medMin = median(log.map(g => g[2]));
+    for (let t = Math.max(6, log.length - 6); t < log.length; t++) {
+      if (log[t][2] >= SHORT_GAME * medMin) folds[i % 2].push([log.slice(0, t), log[t][1]]); // a game cut short isn't predictable
+    }
+  });
+  const all = [...folds[0], ...folds[1]];
+  if (all.length < 300) return null;
+  const mean = h => h.reduce((a, g) => a + g[1], 0) / h.length;
+  const n0 = folds[0].length;
+  // Each setting's miss on every case, once; folds are slices of it (fold 0 first).
+  const miss = TUNE_GRID.map(cfg => all.map(([h, y]) => { const x = logEstimate(h, cfg); return Math.abs((x ? x.rate * x.min : mean(h)) - y); }));
+  const avg = (a, i = 0, j = a.length) => { let t = 0; for (let k = i; k < j; k++) t += a[k]; return t / Math.max(1, j - i); };
+  const best = (i, j) => miss.reduce((b, e, k) => (avg(e, i, j) < avg(miss[b], i, j) ? k : b), 0);
+  // Out of sample: fit on one half of the players, score on the other, and the other way round.
+  const b0 = best(0, n0), b1 = best(n0, all.length);
+  const smart = (avg(miss[b1], 0, n0) * n0 + avg(miss[b0], n0, all.length) * (all.length - n0)) / all.length;
+  const ref = f => avg(all.map(([h, y]) => Math.abs(f(h) - y)));
+  return {
+    params: { ...TUNE_GRID[best(0, all.length)] }, n: all.length, players: byId.size,
+    smart, defaults: avg(miss[TUNE_GRID.findIndex(c => c.hlRate === SMART_DEFAULTS.hlRate && c.hlMin === SMART_DEFAULTS.hlMin && c.outlierSd === SMART_DEFAULTS.outlierSd)]),
+    plain: ref(mean), last5: ref(h => mean(h.slice(-5))),
+  };
+}
+
+// ---- Opponent defense
+// How much fantasy production each NBA team gives up, from the league's game logs: each
+// normal game's points per minute vs that player's own norm, grouped by the opponent,
+// relative to the league as a whole, shrunk toward average (a team needs ~150 logged
+// player-games to count half) and capped at ±8%. Applied to each future game.
+const oppMemo = new WeakMap();
+export function oppFactors(m) {
+  if (oppMemo.has(m)) return oppMemo.get(m);
+  const acc = {}, seen = new Set();
+  let W = 0, X = 0;
+  for (const p of [...m.teams.flatMap(t => t.roster), ...(m.poolFAs || m.freeAgents || [])]) {
+    if (seen.has(p.id) || !p.log?.length) continue;
+    seen.add(p.id);
+    const est = logEstimate(p.log, SMART_DEFAULTS);
+    if (!est || !(est.rate > 0)) continue;
+    const medMin = median(p.log.filter(g => g[2] > 0).map(g => g[2]));
+    const games = m.proTeams[p.proTeamId]?.games || {};
+    for (const [sp, fp, min] of p.log) {
+      const opp = games[sp]?.opp;
+      if (!opp || !(min >= SHORT_GAME * medMin)) continue;
+      const r = Math.max(0, Math.min(3, fp / min / est.rate));
+      const a = acc[opp] ||= { w: 0, x: 0, n: 0 };
+      a.w += min; a.x += min * r; a.n++;
+      W += min; X += min * r;
+    }
+  }
+  const lg = W ? X / W : 1, out = {};
+  for (const [id, a] of Object.entries(acc)) {
+    const raw = a.x / a.w / lg, k = a.n / (a.n + 150);
+    out[id] = Math.max(0.92, Math.min(1.08, 1 + (raw - 1) * k));
+  }
+  oppMemo.set(m, out);
+  return out;
+}
+export const oppFactor = (m, opp) => (adjustments.opp && opp ? oppFactors(m)[opp] ?? 1 : 1);
+
 // Minutes a player is expected to play in a game (for in-game projections), or null.
 export const expMinutes = p => { const x = smartParts(p); return x.min > 0 ? x.min : (p.stats?.season?.min > 0 ? p.stats.season.min : null); };
 
@@ -365,6 +463,7 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
   const now = Date.now();
   const cur = new Set(m.periods[m.currentPeriod] || []);
   const u = adjustments.usage ? usageCtx(m, basis) : null;
+  const oppF = adjustments.opp ? oppFactors(m) : null;
   // Everything about a player that doesn't change day to day, looked up once. Same rules
   // as gameLeft / availableOn / dtdFactor / dayFactor, inlined: this is the hot loop.
   const info = roster.map(p => {
@@ -374,12 +473,12 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
       p, v, games: m.proTeams[p.proTeamId]?.games || {},
       backSP: !out ? 0 : p.outForSeason || !p.returnSP ? Infinity : p.returnSP,
       dtd: isDTD(p), star: adjustments.rest && v >= REST_STAR, join: p.joinSP || 0,
-      team: p.proTeamId, me: u && p.proTeamId ? u.own.get(p.id) : null,
+      team: p.proTeamId, me: u && p.proTeamId ? u.own.get(p.id) : null, cv: volOf(p),
     };
   });
   const players = track ? new Map(roster.map(p => [p, { g: 0, pts: 0, avail: 0, bench: 0, out: 0 }])) : null;
   const slotPts = track ? {} : null;
-  let total = 0, games = 0, liveGames = 0;
+  let total = 0, games = 0, liveGames = 0, variance = 0;
   const days = [];
   for (const sp of sps) {
     const wt = w ? w.get(sp) ?? 1 : 1;
@@ -399,12 +498,13 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
       if (x.dtd && inCur) v *= 0.8;
       if (u && x.team) v *= usageMult(m, u, x.team, x.me, sp);
       if (x.star && x.games[sp - 1]) v *= REST_FACTOR;
+      if (oppF) v *= oppF[g.opp] ?? 1;
       if (started) {
         const rest = livePart(m, x.p, v, now);
-        if (rest.pts > 0) { live += rest.pts; liveGames += rest.frac; if (track) players.get(x.p).pts += rest.pts; }
+        if (rest.pts > 0) { live += rest.pts; liveGames += rest.frac; variance += (x.cv * v) ** 2 * rest.frac * wt; if (track) players.get(x.p).pts += rest.pts; }
         continue;
       }
-      playing.push({ p: x.p, v });
+      playing.push({ p: x.p, v, cv: x.cv });
     }
     playing.sort((a, b) => b.v - a.v);
     const today = sp === m.currentSP;
@@ -412,7 +512,7 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
     const { used, owner } = fillLineup(playing, daySlots, today ? daySlots.join(',') : slotsKey);
     const pts = used.reduce((a, x) => a + x.v, 0) + live;
     total += pts * wt;
-    if (wt > 0) games += used.length;
+    if (wt > 0) { games += used.length; for (const x of used) variance += (x.cv * x.v) ** 2 * wt; }
     if (track) {
       for (const x of playing) players.get(x.p).avail++;
       owner.forEach((pi, si) => {
@@ -430,8 +530,11 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
       benched: playing.length - used.length,
     });
   }
-  return { total, games, days, players, slotPts, live: liveGames };
+  return { total, games, days, players, slotPts, live: liveGames, variance };
 }
+// Uncertainty of a projected score difference: each projected game's own spread, plus
+// ~6% of the totals for lineup, minutes and injury surprises.
+export const matchupSd = (h, a) => Math.sqrt((h.variance || 0) + (a?.variance || 0) + (0.06 * (h.total + (a?.total || 0))) ** 2) + 5;
 
 // Open roster spots: a roster with fewer players than the league's roster spots (IR
 // aside) is assumed to fill them with the best available free agents (by Proj/G, never
@@ -973,7 +1076,7 @@ export function projectMatchup(m, period, home, away, basis, homePts = 0, awayPt
   const a = away ? projectDays(m, away.roster, days, basis) : { total: 0, games: 0 };
   const hp = homePts + h.total, ap = awayPts + a.total;
   // Uncertainty: ~12.5 FP per player-game of noise, plus ~6% for lineup/minutes changes.
-  const sd = Math.sqrt((h.games + a.games + (h.live || 0) + (a.live || 0)) * 160 + (0.06 * (h.total + a.total)) ** 2) + 5;
+  const sd = matchupSd(h, a);
   const winProb = days.length ? phi((hp - ap) / sd) : (hp > ap ? 1 : hp < ap ? 0 : 0.5);
   return { homeProj: hp, awayProj: ap, homeGames: h.games, awayGames: a.games, winProb, final: !days.length, homeDays: h.days, awayDays: a.days || [] };
 }
@@ -1822,20 +1925,20 @@ export function funStats(m, basis) {
     if (!ms.length) continue;
     const final = p < m.currentPeriod;
     const days = final ? [] : daysLeft(m, p);
-    const wk = { period: p, final, score: {}, opp: {}, games: {}, rem: {} };
+    const wk = { period: p, final, score: {}, opp: {}, games: {}, rem: {}, var: {} };
     for (const x of ms) for (const [me, them] of [[x.home, x.away], [x.away, x.home]]) {
       const id = me.teamId;
       wk.opp[id] = them.teamId;
-      if (final || !team(id)) { wk.score[id] = me.pts || 0; wk.games[id] = 0; wk.rem[id] = 0; continue; }
+      if (final || !team(id)) { wk.score[id] = me.pts || 0; wk.games[id] = 0; wk.rem[id] = 0; wk.var[id] = 0; continue; }
       const pr = projectDays(m, team(id).roster, days, basis);
       wk.score[id] = (p === m.currentPeriod ? me.pts || 0 : 0) + pr.total;
-      wk.games[id] = pr.games; wk.rem[id] = pr.total;
+      wk.games[id] = pr.games; wk.rem[id] = pr.total; wk.var[id] = pr.variance;
     }
     wk.ids = Object.keys(wk.score).map(Number);
     wk.wp = (x, y) => {
       const d = wk.score[x] - wk.score[y];
       if (wk.final) return d > 0 ? 1 : d < 0 ? 0 : 0.5;
-      return phi(d / (Math.sqrt((wk.games[x] + wk.games[y]) * 160 + (0.06 * (wk.rem[x] + wk.rem[y])) ** 2) + 5));
+      return phi(d / matchupSd({ variance: wk.var[x], total: wk.rem[x] }, { variance: wk.var[y], total: wk.rem[y] }));
     };
     season.push(wk);
   }
