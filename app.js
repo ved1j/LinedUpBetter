@@ -57,6 +57,7 @@ const isLocked = id => !!state.pnotes[id]?.lock;
 const xBtn = id => `<button class="xbtn" data-act="ban" data-id="${id}" title="Never suggest this player (waivers, trades, everything)" aria-label="Never suggest this player">✕</button>`;
 const noteOf = id => state.pnotes[id]?.note || '';
 // Bumped on every star / note / lock / ban change so cached results recompute.
+const injCalls = () => Object.fromEntries(Object.entries(state.pnotes).filter(([, n]) => n.inj?.mode).map(([id, n]) => [id, n.inj]));
 const savePNotes = () => { state.pv = (state.pv || 0) + 1; return store.set(`pnotes:${leagueKey()}`, state.pnotes); };
 const pct = x => (Number.isFinite(x) ? `${Math.min(99, Math.max(1, Math.round(x * 100)))}%` : '–');
 const STAR = '<span class="star" title="Starred">★</span>';
@@ -96,7 +97,33 @@ function badge(p) {
   const map = { OUT: ['O', 'b-out'], INJURY_RESERVE: ['IR', 'b-out'], SUSPENSION: ['SSPD', 'b-out'], DAY_TO_DAY: ['DTD', 'b-dtd'], QUESTIONABLE: ['Q', 'b-dtd'] };
   const b = map[p.injury];
   const tip = [p.injuryType, A.returnLabel(p)].filter(Boolean).join(' · ');
-  return b ? `<span class="badge ${b[1]}" ${tip ? `title="${esc(tip)}"` : ''}>${b[0]}</span>` : '';
+  const call = p.injCall ? `<span class="badge b-call" title="Your injury call (overrides ESPN): ${esc(callText(p))}">✎</span>` : '';
+  return (b ? `<span class="badge ${b[1]}" ${tip ? `title="${esc(tip)}"` : ''}>${b[0]}</span>` : '') + call;
+}
+const fmtISO = iso => new Date(iso + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+function callText(p) {
+  const c = p.injCall;
+  if (!c) return '';
+  return c.mode === 'healthy' ? 'healthy, playing' : c.mode === 'ofs' ? 'out for the season' : c.back ? `out, back ${fmtISO(c.back)}` : 'out indefinitely';
+}
+function espnText(p) {
+  const e = p.espnInj || p;
+  if (e.injury === 'ACTIVE' || !e.injury) return 'healthy';
+  if (e.injury === 'DAY_TO_DAY' || e.injury === 'QUESTIONABLE') return 'day-to-day';
+  return e.outForSeason ? 'out for the season' : e.returnDate ? `out, back ${fmtISO(e.returnDate)}` : 'out, no return date';
+}
+// Player panel: set your own injury timeline when you know more than ESPN.
+function vInjCall(p) {
+  const c = p.injCall;
+  const today = A.spDate(state.model, state.model.currentSP).toLocaleDateString('en-CA');
+  const chip = (v, label) => `<button class="chip ${c?.mode === v && (v !== 'out' || !c.back) ? 'on' : ''}" data-act="injset" data-v="${v}">${label}</button>`;
+  return `<div class="injcall"><div class="rk-label">Injury timeline <span class="muted">ESPN: ${esc(espnText(p))}</span></div>
+    <div class="chips" style="margin:0 0 6px">
+      <label class="injdate">Back on <input type="date" data-act="injdate" min="${today}" value="${c?.mode === 'out' && c.back ? c.back : ''}"></label>
+      ${chip('out', 'Out indefinitely')}${chip('ofs', 'Out for season')}${chip('healthy', 'Healthy')}
+      ${c ? '<button class="link" data-act="injset" data-v="">Use ESPN’s</button>' : ''}
+    </div>
+    <p class="small ${c ? 'up' : 'muted'}" style="margin:0">${c ? `Your call: ${esc(callText(p))}. Used everywhere instead of ESPN's: lineups, projections, trades, waivers and teammates' usage.` : 'Know more than ESPN? Set when he’s back (or that he’s healthy) and every projection uses your call.'}</p></div>`;
 }
 function pCell(p, extra = '') {
   const pos = p.eligible?.length ? p.eligible.join('/') : p.pos;
@@ -308,10 +335,24 @@ function reanalyze() {
   // Players you've X'd out never show up in waiver suggestions, streaming plans or stash
   // lists (but still count as teammates for usage and as trade fill-ins).
   m.banned = bannedSet();
+  // Your injury calls override ESPN's status everywhere.
+  A.applyInjuryCalls(m, injCalls());
   state.an = A.analyze({ ...m, freeAgents: m.freeAgents.filter(p => !m.banned.has(p.id)), poolFAs: m.freeAgents }, state.settings.basis);
   state.index = new Map();
   for (const t of m.teams) for (const p of t.roster) state.index.set(p.id, { p, ownerId: t.id });
   for (const p of m.freeAgents) if (!state.index.has(p.id)) state.index.set(p.id, { p, ownerId: null });
+}
+async function setInjCall(id, call) {
+  const { inj, ...rest } = state.pnotes[id] || {};
+  state.pnotes[id] = call ? { ...rest, inj: call } : rest;
+  const name = state.index.get(id)?.p.name || 'Player';
+  await afterInjCall(call ? `${name}: ${call.mode === 'healthy' ? 'healthy' : call.mode === 'ofs' ? 'out for the season' : call.back ? `back ${fmtISO(call.back)}` : 'out indefinitely'} (your call)` : `${name}: back to ESPN's injury info`);
+}
+async function afterInjCall(msg) {
+  await savePNotes();
+  // A fresh model object drops calculations cached on the old one (teammates' usage etc.).
+  state.model = { ...state.model };
+  reanalyze(); state.keepScroll = true; render(); toast(msg);
 }
 async function saveSettings() { await store.set('settings', state.settings); }
 async function setFocusList(list, msg = '') {
@@ -1513,7 +1554,7 @@ function vMatchupDays() {
 // Your lineup before vs after a trade: games started, empty slots and benched games per
 // week (your focus weeks, or the next few), then a Roster-style day grid for one week
 // showing who starts, sits or is out, with incoming players tagged and outgoing ones faded.
-function vTradeLineup(after, inIds, outPlayers) {
+function vTradeLineup(after, inIds, outPlayers, otherRosters = {}) {
   const { an, model: m } = state;
   const b = state.settings.basis;
   const before = an.my.roster;
@@ -1533,16 +1574,30 @@ function vTradeLineup(after, inIds, outPlayers) {
     const dlt = y - x, cls = Math.abs(dlt) < 0.5 ? 'muted' : (dlt > 0) === goodUp ? 'up' : 'down';
     return `${f0(x)} → <b>${f0(y)}</b> <span class="small ${cls}">${dlt ? signed(dlt) : '±0'}</span>`;
   };
-  const row = (label, r0, r1, cls = '') => `<tr class="${cls}"><td>${label}</td>
+  // Each week's matchup before and after (the partner's roster changes too, which matters
+  // when you play them).
+  const oddsB = Object.fromEntries(A.matchupOdds(m, an.my.id, weeks, b).map(o => [o.period, o]));
+  const oddsA = Object.fromEntries(A.matchupOdds(m, an.my.id, weeks, b, { ...otherRosters, [an.my.id]: after }).map(o => [o.period, o]));
+  const score = o => (o?.opp ? `${f0(o.myProj)}–${f0(o.oppProj)}` : o ? f0(o.myProj) : '–');
+  const wpCell = (o0, o1) => {
+    if (!o0?.opp || !o1?.opp) return '<td class="num muted">–</td>';
+    const d = o1.winProb - o0.winProb;
+    return `<td class="num">${pct(o0.winProb)} → <b class="${d > 0.005 ? 'up' : d < -0.005 ? 'down' : ''}">${pct(o1.winProb)}</b></td>`;
+  };
+  const row = (label, r0, r1, cls = '', id = null) => `<tr class="${cls}"><td>${label}</td>
+      <td class="num">${id != null ? `${score(oddsB[id])} → <b>${score(oddsA[id])}</b>` : ''}</td>${id != null ? wpCell(oddsB[id], oddsA[id]) : `<td class="num">${expW}</td>`}
       <td class="num">${arrow(sum(r0, 'starts'), sum(r1, 'starts'))}</td>
       <td class="num">${arrow(sum(r0, 'open'), sum(r1, 'open'), false)}</td>
       <td class="num">${arrow(sum(r0, 'benched'), sum(r1, 'benched'), false)}</td>
       <td class="num">${signed(r1.total - r0.total)}</td></tr>`;
+  const ew = o => Object.values(o).reduce((a, x) => a + (x.opp ? x.winProb : 0), 0);
+  const nOpp = Object.values(oddsB).filter(x => x.opp).length;
+  const expW = nOpp ? `<span title="Expected wins over these ${nOpp} weeks">${ew(oddsB).toFixed(1)} → <b class="${ew(oddsA) - ew(oddsB) > 0.01 ? 'up' : ew(oddsA) - ew(oddsB) < -0.01 ? 'down' : ''}">${ew(oddsA).toFixed(1)}</b> wins</span><br><span class="small muted">in these ${nOpp} weeks</span>` : '';
   const rest = f ? null : (() => { const sps = A.futureDays(m); return { b: proj(before, sps), a: proj(after, sps) }; })();
   const total = f ? { b: { days: per.flatMap(x => x.b.days), total: per.reduce((a, x) => a + x.b.total, 0) }, a: { days: per.flatMap(x => x.a.days), total: per.reduce((a, x) => a + x.a.total, 0) } } : rest;
   const wkLabel = id => { const o = oppIn(id); return `${wkName(id)}${o ? ` <span class="small muted">vs ${esc(o.name)}</span>` : ''}`; };
-  const summary = `<div class="scrollx"><table class="impact"><thead><tr><th>Week</th><th class="num" title="Games your players start in the best daily lineup">Games started</th><th class="num" title="Lineup slots nobody can fill">Empty slots</th><th class="num" title="Games lost because the lineup is full that night">Benched</th><th class="num">Points</th></tr></thead><tbody>
-      ${per.map(x => row(`<button class="link wklink" data-act="twk" data-p="${x.id}">${wkLabel(x.id)}</button>`, x.b, x.a, x.id === wk ? 'me' : '')).join('')}
+  const summary = `<div class="scrollx"><table class="impact"><thead><tr><th>Week</th><th class="num" title="Projected final score, you–them, before → after (this week: points so far + the rest)">Score</th><th class="num" title="Win chance before → after">Win %</th><th class="num" title="Games your players start in the best daily lineup">Games started</th><th class="num" title="Lineup slots nobody can fill">Empty slots</th><th class="num" title="Games lost because the lineup is full that night">Benched</th><th class="num">Points</th></tr></thead><tbody>
+      ${per.map(x => row(`<button class="link wklink" data-act="twk" data-p="${x.id}">${wkLabel(x.id)}</button>`, x.b, x.a, x.id === wk ? 'me' : '', x.id)).join('')}
       ${row(f ? 'All your focus weeks' : 'Rest of the season', total.b, total.a, 'sum')}</tbody></table></div>`;
 
   // Day grid for the chosen week.
@@ -1654,7 +1709,7 @@ function vTrade() {
         ${z ? `<span class="muted">${esc(partner.name)}: ${signed(theirs2)}${verdict > 0 && theirs2 > 0 ? ' — good for both, easy sell.' : verdict > 0 && vGive >= vGet * 0.97 ? ' — looks fair to them on paper.' : ''}</span>` : ''}</p>
       ${drops.length ? `<p class="muted small">Roster spots: ${drops.join('; ')}. A team left a player short fills the spot with the best free agent for its lineup.</p>` : ''}
       ${faNote.length ? `<p class="muted small">${faNote.join('; ')}. That part isn't counted above, since it doesn't need the trade.</p>` : ''}
-      ${vTradeLineup(a.roster, new Set([...get, ...a.adds].map(p => p.id)), [...give, ...a.drops])}`;
+      ${vTradeLineup(a.roster, new Set([...get, ...a.adds].map(p => p.id)), [...give, ...a.drops], partner && z ? { [partner.id]: z.roster } : {})}`;
   }
   const bs = A.buySell(m, an.my.id, b);
   const bsRow = (x, act) => `<div class="pick">${pCell(x.p)}<div class="meta">${f1(x.p.stats.l15.avg)}<small> L15</small><br>${f1(x.p.stats.season.avg)}<small> season</small></div>
@@ -1957,7 +2012,7 @@ function vInjuries() {
     <div class="scrollx"><table class="injt"><thead><tr><th>Player</th><th>Team</th><th>Status</th><th class="num" title="Games missed of games left this season">Misses</th><th>Who benefits</th></tr></thead><tbody>
     ${list.map(r => `<tr><td>${pCell(r.p)}</td>
       <td>${r.owner ? `<button class="tlink" data-view="${r.owner.id}">${esc(r.owner.name)}</button>` : '<span class="badge b-wv">FREE AGENT</span>'}</td>
-      <td class="small">${esc([r.p.injuryType, A.isOut(r.p) ? A.returnLabel(r.p) : 'Day-to-day'].filter(Boolean).join(' · '))}</td>
+      <td class="small">${r.p.injCall ? `<span class="up">Your call: ${esc(callText(r.p))}</span><br><span class="muted">ESPN: ${esc(espnText(r.p))}</span>` : esc([r.p.injuryType, A.isOut(r.p) ? A.returnLabel(r.p) : 'Day-to-day'].filter(Boolean).join(' · '))}</td>
       <td class="num">${A.isOut(r.p) ? `${r.missed}<small class="muted">/${r.sched}</small>` : '<span class="muted">–</span>'}</td>
       <td class="benef">${r.beneficiaries.length ? `<span class="small up">+${Math.round(r.bump * 100)}%</span> ${r.beneficiaries.map(b => `<button class="chip benchip ${b.owner ? '' : 'fa'}" data-player="${b.q.id}" title="${b.owner ? esc(b.owner.name) : 'Free agent: pickup idea'}">${esc(b.q.name)}${b.owner ? '' : ' <span>FA</span>'}</button>`).join('')}` : '<span class="muted small">–</span>'}</td></tr>`).join('')}
     </tbody></table></div></section>`;
@@ -1969,7 +2024,11 @@ function vInjuries() {
     pick.set(b.q.id, x);
   }
   const picks = [...pick.values()].sort((a, b) => b.gain - a.gain).slice(0, 6);
-  return `${picks.length ? `<section class="card"><h3>Injury pickups <span class="r muted small">free agents whose role grows while a teammate is out</span></h3>
+  const calls = [...state.index.values()].map(x => x.p).filter(p => p.injCall);
+  const callCard = calls.length ? `<section class="card"><h3>Your injury calls <span class="r muted small"><button class="link" data-act="injclear">Use ESPN's for all</button></span></h3>
+      ${calls.map(p => `<div class="pick">${pCell(p)}<div class="meta"><span class="up">${esc(callText(p))}</span><br><small class="muted">ESPN: ${esc(espnText(p))}</small></div><button class="btn mini" data-player="${p.id}">Change</button></div>`).join('')}
+      <p class="muted small">These replace ESPN's injury info everywhere. Set one from any player's panel (Injury timeline).</p></section>` : '';
+  return `${callCard}${picks.length ? `<section class="card"><h3>Injury pickups <span class="r muted small">free agents whose role grows while a teammate is out</span></h3>
       ${picks.map(x => `<div class="pick">${pCell(x.q)}<div class="meta">${f1(val(x.q))}<small> proj/G</small><br><small>with ${esc(x.because.slice(0, 2).join(' & '))} out</small></div><div class="gain">+${f1(x.gain)}</div>${xBtn(x.q.id)}</div>`).join('')}
       <p class="muted small">+ = extra fantasy points per game from the usage bump while those teammates are out (already in their projections).</p></section>` : ''}
     ${group(`${esc(an.my.name)}`, rows.filter(r => r.mine))}
@@ -2109,6 +2168,7 @@ function vDrawer() {
       <div><span class="k">Playoff G</span><span class="v">${A.gamesIn(m, p, po)}</span></div>
     </div>
     ${vSmart(p)}
+    ${vInjCall(p)}
     <table><thead><tr><th>Split</th><th class="num">Avg FP</th><th class="num">GP</th></tr></thead><tbody>
       ${row('season', 'Season')}${row('l7', 'Last 7')}${row('l15', 'Last 15')}${row('l30', 'Last 30')}${row('proj', 'ESPN projection')}${row('prev', 'Last season')}
     </tbody></table>
@@ -2251,6 +2311,8 @@ document.addEventListener('click', async e => {
     await savePNotes(); reanalyze(); state.keepScroll = true; render(); return;
   }
   if (act === 'toggle-hidden') { e.preventDefault(); state.showHidden = !state.showHidden; state.keepScroll = true; render(); return; }
+  if (act === 'injset') { await setInjCall(state.openPlayer, t.dataset.v ? { mode: t.dataset.v, back: null } : null); return; }
+  if (act === 'injclear') { for (const id of Object.keys(state.pnotes)) if (state.pnotes[id].inj) { const { inj, ...rest } = state.pnotes[id]; state.pnotes[id] = rest; } await afterInjCall('Back to ESPN’s injury info for everyone'); return; }
   if (act === 'pstar') {
     const id = state.openPlayer;
     state.pnotes[id] = { ...state.pnotes[id], star: !isStar(id) };
@@ -2395,6 +2457,7 @@ document.addEventListener('change', async e => {
   const act = e.target.dataset.act;
   if (act === 'view') { setView(+e.target.value); return; }
   if (act === 'partner') { state.trade.partner = +e.target.value; state.trade.get = []; render(); return; }
+  if (act === 'injdate') { await setInjCall(state.openPlayer, e.target.value ? { mode: 'out', back: e.target.value } : null); return; }
   if (act === 'farg') { state.finder.arg = e.target.value ? +e.target.value : null; state.finder.status = 'idle'; runFinder(); return; }
   if (act === 'ip') { const v = e.target.value; Object.assign(state.ideaView, { partner: v === 'all' ? 'all' : +v, limit: 10 }); state.keepScroll = true; render(); return; }
   if (e.target.dataset.trade) {

@@ -638,3 +638,9 @@ table.mdx-days { width: auto; min-width: 60%; }
 table.mdx-days td:first-child { min-width: 64px; }
 
 .smartline { margin: 10px 0; line-height: 1.5; }
+
+/* Your injury calls */
+.b-call { background: none; color: var(--volt); border: 1px solid rgba(212, 255, 58, .45); }
+.injcall { margin: 12px 0; }
+.injdate { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin-right: 6px; }
+.injdate input { width: auto; padding: 3px 6px; font-size: 12px; }

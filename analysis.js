@@ -12,6 +12,31 @@ export function availableOn(m, p, sp) {
   if (p.outForSeason || !p.returnSP) return false;
   return sp >= p.returnSP;
 }
+// Your own injury calls, when you know more than ESPN. calls[playerId] = { mode, back }:
+//  out     out until `back` (YYYY-MM-DD), or indefinitely with no date
+//  ofs     out for the season
+//  healthy playing now
+// Applied to every copy of the player in the model (rosters and free agents), keeping
+// ESPN's own status in p.espnInj so a call can be undone. Everything downstream (lineups,
+// projections, trades, waivers, teammates' usage) reads the same fields.
+export function applyInjuryCalls(m, calls = {}) {
+  const d1 = new Date(m.day1 + 'T12:00:00');
+  for (const p of [...m.teams.flatMap(t => t.roster), ...(m.freeAgents || [])]) {
+    if (!p.espnInj) p.espnInj = { injury: p.injury, returnDate: p.returnDate, returnSP: p.returnSP, outForSeason: p.outForSeason };
+    Object.assign(p, p.espnInj);
+    p.injCall = null;
+    const c = calls[p.id];
+    if (!c?.mode) continue;
+    p.injCall = c;
+    if (c.mode === 'healthy') Object.assign(p, { injury: 'ACTIVE', returnDate: null, returnSP: null, outForSeason: false });
+    else if (c.mode === 'ofs') Object.assign(p, { injury: 'OUT', returnDate: null, returnSP: null, outForSeason: true });
+    else if (c.mode === 'out') {
+      const back = c.back ? new Date(c.back + 'T12:00:00') : null;
+      Object.assign(p, { injury: 'OUT', outForSeason: false, returnDate: c.back || null, returnSP: back ? Math.round((back - d1) / 864e5) + 1 : null });
+    }
+  }
+}
+
 // Day-to-day discount applies to the current matchup only.
 const dtdFactor = (m, p, sp) => (isDTD(p) && (m.periods[m.currentPeriod] || []).includes(sp) ? 0.8 : 1);
 
@@ -1097,7 +1122,10 @@ export function scoreboard(m, period, basis) {
 // swaps in rosters, say after a trade, for either side. Scores already in count.
 export function focusOdds(m, teamId, basis, rosters = {}) {
   const fp = focusPeriods(m, teamId);
-  if (!fp) return [];
+  return fp ? matchupOdds(m, teamId, fp, basis, rosters) : [];
+}
+// Same for any list of weeks.
+export function matchupOdds(m, teamId, fp, basis, rosters = {}) {
   const team = id => { const t = m.teams.find(x => x.id === id); return t && rosters[id] ? { ...t, roster: rosters[id] } : t; };
   const me = team(teamId);
   return fp.map(id => {
