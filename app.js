@@ -599,6 +599,57 @@ function vRoster() {
   </section>`;
 }
 
+// What if: your team with free agents swapped in for players you pick. Rest-of-season and
+// this-week points, then every upcoming week's projected score, win chance, games started
+// and empty slots before -> after, and a day grid (shared with the trade analyzer).
+function vWhatIf() {
+  const { an, model: m } = state;
+  const b = state.settings.basis;
+  const w = state.whatif ||= { team: an.my.id, drop: [], add: [], q: '' };
+  if (w.team !== an.my.id) Object.assign(w, { team: an.my.id, drop: [], add: [], q: '' });
+  const faById = new Map(m.freeAgents.map(p => [p.id, p]));
+  w.drop = w.drop.filter(id => an.my.roster.some(p => p.id === id));
+  w.add = w.add.filter(id => faById.has(id));
+  const drops = an.my.roster.filter(p => w.drop.includes(p.id));
+  const adds = w.add.map(id => faById.get(id));
+  const order = s => (s === 13 ? 99 : s === 12 ? 50 : s ?? 40);
+  const dropChips = an.my.roster.slice().sort((p, q) => order(p.slot) - order(q.slot) || val(q) - val(p))
+    .map(p => `<button class="chip wchip ${w.drop.includes(p.id) ? 'on' : ''}" data-act="widrop" data-id="${p.id}" title="${w.drop.includes(p.id) ? 'Keep' : 'Drop'} ${esc(p.name)}">${esc(p.name)}${badge(p)} <span>${f1(val(p))}</span></button>`).join('');
+  // Free agents: search by name, or the best rest-of-season adds for your roster.
+  const q = w.q.trim().toLowerCase();
+  const gain = new Map(an.waivers.map(x => [x.p.id, x.rosFP]));
+  const pool = (q ? m.freeAgents.filter(p => p.name.toLowerCase().includes(q)).sort((p, r) => val(r) - val(p))
+    : an.waivers.slice().sort((x, y) => (y.rosFP ?? -1e9) - (x.rosFP ?? -1e9)).map(x => x.p))
+    .filter(p => !w.add.includes(p.id) && !isBanned(p.id)).slice(0, 8);
+  const faRows = pool.map(p => `<div class="pick">${pCell(p, p.status === 'WAIVERS' ? '<span class="badge b-wv">W</span>' : '')}<div class="meta">${f1(val(p))}<small> proj/G</small>${gain.get(p.id) != null ? `<br><small class="${gain.get(p.id) > 0 ? 'up' : 'muted'}">${signed(gain.get(p.id))} rest of season over your weakest player</small>` : ''}</div><button class="btn mini" data-act="wiadd" data-id="${p.id}">Add</button></div>`).join('')
+    || `<p class="muted small">${q ? 'No free agent matches that name.' : 'No free agents to show.'}</p>`;
+  const addChips = adds.map(p => `<button class="chip wchip on add" data-act="wiunadd" data-id="${p.id}" title="Remove ${esc(p.name)}">+ ${esc(p.name)} <span>${f1(val(p))}</span> ✕</button>`).join('');
+  let result = `<p class="muted small" style="margin:10px 0 0">Pick players to drop and free agents to add to see your team's projections and odds with that roster.</p>`;
+  if (drops.length || adds.length) {
+    const after = [...an.my.roster.filter(p => !w.drop.includes(p.id)), ...adds.map(p => ({ ...p, slot: 12 }))];
+    const cap = A.rosterSpots(m), count = after.filter(p => p.slot !== 13).length;
+    const S = A.exactScorer(m, b);
+    const ros = S(after, an.my) - S(an.my.roster, an.my);
+    const wk = A.projectDays(m, after, an.rem, b).total - an.base.total;
+    const left = A.addsLeft(m, an.my);
+    const notes = [
+      count > cap ? `<p class="warnline">That's ${count - cap} more player${count - cap > 1 ? 's' : ''} than your ${cap} roster spots: drop ${count - cap} more.</p>` : '',
+      m.acqLimit > 0 && adds.length > left ? `<p class="warnline">${adds.length} adds, but you have ${left} left this week: the rest would wait for next week.</p>` : '',
+    ].join('');
+    result = `${notes}<p class="verdict ${ros > 0.5 ? 'up' : ros < -0.5 ? 'down' : ''}" style="margin-top:12px">${signed(ros)} projected points, ${horizon()} · this week ${signed(wk)}</p>
+      ${vTradeLineup(after, new Set(adds.map(p => p.id)), drops)}`;
+  }
+  return `<section class="card" id="whatif"><h3>What if: swap in free agents <span class="r muted small">${drops.length || adds.length ? '<button class="link" data-act="wiclear">Clear</button>' : 'try a roster before you make the moves'}</span></h3>
+    <div class="grid2 wigrid">
+      <div><div class="rk-label">Drop <span class="muted">(click to toggle)</span></div><div class="chips">${dropChips}</div></div>
+      <div><div class="rk-label">Add</div>${addChips ? `<div class="chips">${addChips}</div>` : ''}
+        <input id="wiq" data-act="wisearch" placeholder="Search free agents…" value="${esc(w.q)}" autocomplete="off">
+        <div class="wilist">${faRows}</div></div>
+    </div>
+    ${result}
+  </section>`;
+}
+
 function vWaivers() {
   const { an, model: m } = state;
   const w = state.wv;
@@ -630,7 +681,7 @@ function vWaivers() {
       }).join('')}
       <td class="xcell">${xBtn(x.p.id)}</td></tr>`;
   }).join('');
-  return vPlanCard() + `<section class="card">
+  return vPlanCard() + vWhatIf() + `<section class="card">
     <h3>Waiver wire <span class="r muted small">${an.drop ? `Drop candidate: <b>${esc(an.drop.name)}</b> (${f1(an.dropV)} proj/G, ${A.gamesIn(m, an.drop, an.rem)} GL)` : ''}</span></h3>
     <div class="chips">
       ${['ALL', 'PG', 'SG', 'SF', 'PF', 'C'].map(p => `<button class="chip ${w.pos === p ? 'on' : ''}" data-pos="${p}">${p}</button>`).join('')}
@@ -2153,6 +2204,7 @@ function vDrawer() {
       <button class="btn ${isStar(p.id) ? 'primary' : ''}" data-act="pstar">${isStar(p.id) ? '★ Starred' : '☆ Star player'}</button>
       ${ownerId !== state.an.my.id ? `<button class="btn ${isBanned(p.id) ? 'warnbtn' : ''}" data-act="${isBanned(p.id) ? 'unban' : 'ban'}" data-id="${p.id}" title="Never suggest as a pickup, trade fill-in or trade target">${isBanned(p.id) ? '↺ Allow again' : '🚫 Never suggest'}</button>` : ''}
       ${ownerId != null && ownerId !== state.an.my.id ? `<button class="btn" data-act="target" data-id="${p.id}" data-owner="${ownerId}">⇄ Find trades for</button>` : ''}
+      ${ownerId == null ? `<button class="btn" data-act="wiadd" data-id="${p.id}" data-from="panel" title="See your team's projections and odds with him on it (Waivers → What if)">+ Try on my team</button>` : ''}
       ${ownerId === state.an.my.id ? `<button class="btn ${isLocked(p.id) ? 'warnbtn' : ''}" data-act="plock" title="Untouchable players are never offered in trade ideas or the finder">${isLocked(p.id) ? '🔒 Untouchable' : '🔓 Mark untouchable'}</button>
         <button class="btn" data-act="faway" data-id="${p.id}">⇄ Shop this player</button>` : ''}
     </div>
@@ -2311,6 +2363,17 @@ document.addEventListener('click', async e => {
     await savePNotes(); reanalyze(); state.keepScroll = true; render(); return;
   }
   if (act === 'toggle-hidden') { e.preventDefault(); state.showHidden = !state.showHidden; state.keepScroll = true; render(); return; }
+  if (act === 'widrop' || act === 'wiadd' || act === 'wiunadd' || act === 'wiclear') {
+    const w = state.whatif ||= { team: state.an.my.id, drop: [], add: [], q: '' };
+    const id = +t.dataset.id;
+    if (act === 'widrop') w.drop = w.drop.includes(id) ? w.drop.filter(x => x !== id) : [...w.drop, id];
+    if (act === 'wiadd' && !w.add.includes(id)) w.add = [...w.add, id];
+    if (act === 'wiunadd') w.add = w.add.filter(x => x !== id);
+    if (act === 'wiclear') Object.assign(w, { drop: [], add: [], q: '' });
+    // From a player's panel: jump to the card on the Waivers tab.
+    if (act === 'wiadd' && t.dataset.from === 'panel') { state.openPlayer = null; setTab('waivers'); document.getElementById('whatif')?.scrollIntoView({ block: 'start' }); return; }
+    state.keepScroll = true; render(); return;
+  }
   if (act === 'injset') { await setInjCall(state.openPlayer, t.dataset.v ? { mode: t.dataset.v, back: null } : null); return; }
   if (act === 'injclear') { for (const id of Object.keys(state.pnotes)) if (state.pnotes[id].inj) { const { inj, ...rest } = state.pnotes[id]; state.pnotes[id] = rest; } await afterInjCall('Back to ESPN’s injury info for everyone'); return; }
   if (act === 'pstar') {
@@ -2431,6 +2494,18 @@ document.addEventListener('input', e => {
     const pos = e.target.selectionStart;
     state.keepScroll = true; render();
     const box = document.getElementById('prq');
+    if (box) { box.focus(); box.setSelectionRange(pos, pos); }
+  }, 180);
+});
+let wiTimer;
+document.addEventListener('input', e => {
+  if (e.target.dataset.act !== 'wisearch') return;
+  (state.whatif ||= { team: state.an.my.id, drop: [], add: [], q: '' }).q = e.target.value;
+  clearTimeout(wiTimer);
+  wiTimer = setTimeout(() => {
+    const pos = e.target.selectionStart;
+    state.keepScroll = true; render();
+    const box = document.getElementById('wiq');
     if (box) { box.focus(); box.setSelectionRange(pos, pos); }
   }, 180);
 });

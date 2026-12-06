@@ -644,3 +644,13 @@ table.mdx-days td:first-child { min-width: 64px; }
 .injcall { margin: 12px 0; }
 .injdate { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin-right: 6px; }
 .injdate input { width: auto; padding: 3px 6px; font-size: 12px; }
+
+/* What if: swap in free agents */
+.wigrid { gap: 18px; align-items: start; }
+.chip.wchip { font-family: var(--body); font-weight: 500; letter-spacing: 0; font-size: 12px; padding: 3px 9px; }
+.chip.wchip span { opacity: .7; font-size: 11px; margin-left: 2px; }
+.chip.wchip.on:not(.add) { background: none; color: var(--bad); border-color: rgba(255, 90, 78, .55); text-decoration: line-through; }
+.chip.wchip.on.add { background: none; color: var(--volt); border-color: rgba(212, 255, 58, .55); }
+#wiq { width: 100%; margin: 4px 0 6px; }
+.wilist .pick { padding: 6px 0; }
+#whatif { scroll-margin-top: 52px; }
