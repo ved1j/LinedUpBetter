@@ -222,7 +222,7 @@ async function load(force = false) {
     let model;
     if (s.demo) model = makeDemo();
     else {
-      const key = `cache:v11:${s.leagueId}:${s.season}`; // bump when the parser changes
+      const key = `cache:v12:${s.leagueId}:${s.season}`; // bump when the parser changes
       const c = force ? null : await store.get(key);
       if (c && Date.now() - c.at < CACHE_MS) model = c.model;
       else {
@@ -231,9 +231,9 @@ async function load(force = false) {
           try { espnTab = await getEspnTab(); } catch (e) { console.warn('No ESPN tab', e); }
         }
         // Game logs only change once a day: reuse them for 3 hours.
-        const logKey = `logs:v1:${s.leagueId}:${s.season}`;
+        const logKey = `logs:v2:${s.leagueId}:${s.season}`, histKey = `trades:v1:${s.leagueId}:${s.season}`;
         const lc = await store.get(logKey);
-        const opts = { logs: lc && Date.now() - lc.at < LOGS_MS ? lc : null };
+        const opts = { logs: lc && Date.now() - lc.at < LOGS_MS ? lc : null, tradeHist: await store.get(histKey) };
         try {
           if (espnTab) {
             setTransport(tabTransport(espnTab.id));
@@ -264,8 +264,10 @@ async function load(force = false) {
           throw e;
         }
         model.fetchedAt = Date.now();
-        if (model.gameLogs?.fresh) await store.set(logKey, { at: model.gameLogs.at, logs: model.gameLogs.logs, start: model.gameLogs.start });
+        if (model.gameLogs?.fresh) await store.set(logKey, { at: model.gameLogs.at, logs: model.gameLogs.logs, start: model.gameLogs.start, trades: model.gameLogs.trades });
         delete model.gameLogs;
+        if (model.tradeHist) await store.set(histKey, model.tradeHist);
+        delete model.tradeHist;
         await store.set(key, { at: Date.now(), model });
       }
     }
@@ -340,7 +342,7 @@ function reanalyze() {
   state.an = A.analyze({ ...m, freeAgents: m.freeAgents.filter(p => !m.banned.has(p.id)), poolFAs: m.freeAgents }, state.settings.basis);
   state.index = new Map();
   for (const t of m.teams) for (const p of t.roster) state.index.set(p.id, { p, ownerId: t.id });
-  for (const p of m.freeAgents) if (!state.index.has(p.id)) state.index.set(p.id, { p, ownerId: null });
+  for (const p of [...m.freeAgents, ...(m.tradePlayers || [])]) if (!state.index.has(p.id)) state.index.set(p.id, { p, ownerId: null });
 }
 async function setInjCall(id, call) {
   const { inj, ...rest } = state.pnotes[id] || {};
@@ -745,7 +747,7 @@ function vFun() {
   const team = id => m.teams.find(t => t.id === id);
   const tb = t => `<button class="tlink" data-view="${t.id}">${esc(t.name)}</button>`;
   const pb = p => `<span class="pn" data-player="${p.id}" title="Notes, news & details">${esc(p.name)}</span>`;
-  const names = ps => ps.map(x => esc(x.p.name)).join(' + ');
+  const names = ps => ps.map(x => esc(x.p.name)).join(' + ') || 'nothing';
   const day = t => A.fmtMD(new Date(t));
   const top = (arr, f) => arr.reduce((a, b) => (a == null || f(b) > f(a) ? b : a), null);
   const rec = r => `${r.w}-${r.l}${r.t ? '-' + r.t : ''}`;
@@ -866,26 +868,26 @@ function vFun() {
   // ---- Trades
   const tradeCard = t => {
     const [a, b] = t.sides;
-    const verdict = t.partial ? `<span class="muted small">${t.sides.length > 2 ? 'several trades went through at once, so who gave what is unclear' : 'the other side has since left rosters'}</span>`
+    const verdict = t.partial ? `<span class="muted small">${t.lost ? "couldn't load everyone in this trade from ESPN" : t.sides.length > 2 ? 'several trades went through at once, so who gave what is unclear' : "ESPN didn't say who went the other way"}</span>`
       : t.share < 0.05 ? '<b class="muted">Even so far</b>'
       : a.net > 0 && b.net > 0 ? `<b class="up">Win-win, ${esc(a.team.name)} a bit more</b>`
       : a.net < 0 && b.net < 0 ? `<b class="down">Lose-lose, ${esc(b.team.name)} hurt more</b>`
       : `<b class="${t.share >= 0.25 ? 'down' : 'up'}">${t.share >= 0.25 ? 'Fleeced: ' : ''}${esc(a.team.name)} won it</b>`;
     const line = (k, v, strong) => `<div class="tr-line ${strong ? 'tot' : ''}"><span>${k}</span><b class="${v >= 0 ? 'up' : 'down'}">${signed(v)}</b></div>`;
     return `<div class="trade"><div class="tr-top"><span class="muted small">${day(t.at)}</span>${verdict}</div>
-      ${t.partial ? '' : `<p class="small tr-say">${esc(a.team.name)} got ${names(a.got)} · ${esc(b.team.name)} got ${names(b.got)}</p>`}
+      ${t.partial ? '' : `<p class="small tr-say">${esc(a.team.name)} got ${names(a.got)} · ${esc(b.team.name)} got ${names(b.got)}${t.guess ? '. <i>ESPN’s trade history wasn’t available, so players who’ve since left those teams may be missing.</i>' : ''}</p>`}
       <div class="tr-sides">${t.sides.map((s, i) => `<div class="tr-side ${!t.partial && i === 0 && t.share >= 0.05 && s.net > 0 ? 'win' : ''}">
         <div>${tb(s.team)} <span class="muted small">got</span></div>
-        ${s.got.map(x => `<div class="tr-p">${pb(x.p)}<span class="muted small">≈${f0(x.since)} pts since · ${f1(x.v)} proj/G</span></div>`).join('')}
+        ${s.got.map(x => `<div class="tr-p">${pb(x.p)}<span class="muted small">≈${f0(x.since)} pts since · ${f1(x.v)} proj/G${x.left ? `<br><i>${x.now ? `now on ${esc(x.now.name)}` : 'now a free agent'}</i>` : ''}</span></div>`).join('')}
         ${t.partial ? '' : `<div class="tr-lines">${line('So far', s.sofar)}${line('Rest of season', s.ros)}${line('Total', s.net, true)}</div>`}</div>`).join('')}</div></div>`;
   };
   const trades = `<section class="card" id="fun-trades"><h3>Trade report card <span class="r muted small">most lopsided first</span></h3>
     <p class="muted small fun-lead">For each side, points gained (or lost) compared with not making the trade.</p>
-    ${F.trades.length ? F.trades.map(tradeCard).join('') : '<p class="muted">No trades this season (that are still on rosters).</p>'}
+    ${F.trades.length ? F.trades.map(tradeCard).join('') : '<p class="muted">No trades this season.</p>'}
     <ul class="howto">
-      <li><b>So far:</b> points the players you got have scored for you, minus what the players you gave scored for them (estimated from games played and their averages). An extra player in an uneven deal is charged at a top free agent's rate.</li>
+      <li><b>Everyone in the trade counts</b>, even players who've since been dropped or traded again: it's judged on the deal as it was made.</li>
+      <li><b>So far:</b> points the players you got have scored since the trade, minus what the players you gave have scored (estimated from games played and their averages). An extra player in an uneven deal counts only for points above a top free agent's.</li>
       <li><b>Rest of season:</b> your projected points the ${horizon()} with the trade vs without it, using your real lineup. In an uneven deal, the team left a player short gets the best free agent.</li>
-      <li>Rebuilt from rosters (players who arrived by trade at the same moment), so a piece that was later dropped or flipped isn't shown.</li>
     </ul></section>`;
 
   // ---- Pickups and moves

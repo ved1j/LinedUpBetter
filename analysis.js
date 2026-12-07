@@ -21,7 +21,7 @@ export function availableOn(m, p, sp) {
 // projections, trades, waivers, teammates' usage) reads the same fields.
 export function applyInjuryCalls(m, calls = {}) {
   const d1 = new Date(m.day1 + 'T12:00:00');
-  for (const p of [...m.teams.flatMap(t => t.roster), ...(m.freeAgents || [])]) {
+  for (const p of [...m.teams.flatMap(t => t.roster), ...(m.freeAgents || []), ...(m.tradePlayers || [])]) {
     if (!p.espnInj) p.espnInj = { injury: p.injury, returnDate: p.returnDate, returnSP: p.returnSP, outForSeason: p.outForSeason };
     Object.assign(p, p.espnInj);
     p.injCall = null;
@@ -947,18 +947,18 @@ export function offReason(m, id, teamId = null, basis = 'smart') {
 
 // Roster after a trade. Incoming players arrive on the bench; if the team now has more
 // players than before, it drops its least useful ones (out-for-season first, then
-// lowest value), never a player it just received.
+// lowest value), never a player it just received (unless dropAny).
 // With `fill` ({ fas, S?, k?, exclude? }), a team left with an open spot (gave more than
 // it got) picks up its best waiver option: fill.fas is that team's free agents ranked by
 // how much each adds to its lineup (rankFillins); with a scorer S, the top k are
 // re-checked on the actual post-trade roster and the best fit wins.
-export function applyTrade(roster, give, get, basis, fill = null) {
+export function applyTrade(roster, give, get, basis, fill = null, dropAny = false) {
   const giveIds = new Set(give.map(p => p.id)), getIds = new Set(get.map(p => p.id));
   let after = [...roster.filter(p => !giveIds.has(p.id)), ...get.map(p => ({ ...p, slot: 12 }))];
   const drops = [], adds = [];
   const worth = p => (p.outForSeason ? -1 : value(p, basis));
   while (after.length > roster.length) {
-    const pool = after.filter(p => !getIds.has(p.id));
+    const pool = dropAny ? after : after.filter(p => !getIds.has(p.id));
     const d = (pool.length ? pool : after).reduce((a, b) => (worth(b) < worth(a) ? b : a));
     drops.push(d);
     after = after.filter(p => p !== d);
@@ -1886,10 +1886,10 @@ export function playerRankings(m, basis) {
 }
 
 // ---- Fun: superlatives, schedule luck, schedule swap, trade report card, waiver heroes
-// Matchup stats use completed regular-season weeks. Trades are rebuilt from current
-// rosters: players who arrived by trade at the same moment were one deal (a piece that
-// was later dropped or flipped is missing). Points "since" are estimates: team games
-// since then × how often the player has played × his average over that stretch.
+// Matchup stats use completed regular-season weeks. Trades are graded on everyone who was
+// in the deal (m.trades, from ESPN's trade history), wherever they are now. Points "since"
+// are estimates: team games since then × how often the player has played × their average
+// over that stretch.
 const spOfTime = (m, t) => Math.floor((t - new Date(m.day1 + 'T00:00:00').getTime()) / 86400000) + 1;
 export function pointsSince(m, p, sinceSP) {
   const games = m.proTeams[p.proTeamId]?.games || {};
@@ -2006,39 +2006,59 @@ export function funStats(m, basis) {
   };
   const luck = { sofar: luckTable(season.filter(w => w.final)), season: luckTable(season) };
 
-  // Trades rebuilt from rosters, graded like the trade analyzer, for each side:
-  //  - rest of season: lineup-aware projection of its roster now vs with the trade undone
-  //    (an uneven deal's open spot filled by the best free agent, extra bodies dropped);
-  //  - so far: points the players it got have scored since, minus what it gave away
-  //    scored, with each extra body charged at replacement level (best free agent).
-  const worth = p => {
-    const since = pointsSince(m, p, spOfTime(m, p.acqDate));
-    return { p, since: since.pts, sinceG: since.games, v: value(p, basis) };
-  };
   const owned = [];
   for (const t of m.teams) for (const p of t.roster) owned.push({ p, t });
-  const arrivals = owned.filter(x => x.p.acqType === 'TRADE' && x.p.acqDate).sort((a, b) => a.p.acqDate - b.p.acqDate);
-  const deals = [];
-  for (const x of arrivals) {
-    const last = deals[deals.length - 1];
-    if (last && x.p.acqDate - last.at <= 5 * 60000) last.items.push(x); else deals.push({ at: x.p.acqDate, items: [x] });
-  }
+
+  // Trades, graded like the trade analyzer on every player in the deal, including ones
+  // since dropped or traded again. For each side:
+  //  - rest of season: lineup-aware projection of its roster with the players it got vs
+  //    with the ones it gave instead (roster kept the same size: extra bodies dropped, an
+  //    open spot filled by the best free agent);
+  //  - so far: points the players it got have scored since, minus what it gave away
+  //    scored. The extra bodies in an uneven deal only count for what they scored above
+  //    replacement level (best free agent), and never below zero: you can drop them.
+  const byId = new Map([...(m.tradePlayers || []), ...(m.poolFAs || m.freeAgents || [])].map(p => [p.id, p]));
+  const home = new Map();
+  for (const { p, t } of owned) { byId.set(p.id, p); home.set(p.id, t); }
   const ex = exactScorer(m, basis), ctx = seasonContext(m, basis, 48);
   const rep = (m.poolFAs || m.freeAgents || []).filter(p => !isOut(p)).reduce((a, p) => Math.max(a, value(p, basis)), 0);
-  const trades = deals.map(d => {
+  const fillMemo = new Map();
+  const fillFor = (t, exclude) => {
+    if (!fillMemo.has(t.id)) fillMemo.set(t.id, rankFillins(m, t, basis, ctx.S));
+    return { fas: fillMemo.get(t.id), S: x => ex(x, t), k: 4, exclude };
+  };
+  const trades = (m.trades || []).map(d => {
     const bySide = new Map();
-    for (const { p, t } of d.items) (bySide.get(t.id) || bySide.set(t.id, { team: t, got: [] }).get(t.id)).got.push(worth(p));
+    const side = id => bySide.get(id) || bySide.set(id, { team: team(id), got: [] }).get(id);
+    let lost = 0;
+    for (const x of d.moves) {
+      if (team(x.from)) side(x.from);
+      const p = byId.get(x.id);
+      if (!p || !team(x.to)) { lost++; continue; }
+      const since = pointsSince(m, p, spOfTime(m, d.at));
+      const t = home.get(p.id) || null;
+      // left: no longer on the team that got them (now on another team, or a free agent).
+      side(x.to).got.push({ p, since: since.pts, sinceG: since.games, v: value(p, basis), left: t?.id !== x.to, now: t });
+    }
     const sides = [...bySide.values()].map(s => ({ ...s, since: s.got.reduce((a, x) => a + x.since, 0) }));
-    // One side only (the rest was dropped or flipped), or several trades processed at the
-    // same moment: we can't tell who gave what, so no verdict.
-    if (sides.length !== 2) return { at: d.at, sides, partial: true, margin: null, share: null };
+    // Some of the deal is unknown: no verdict.
+    if (lost || sides.length !== 2) return { at: d.at, sides, partial: true, lost, margin: null, share: null };
+    const ids = new Set(d.moves.map(x => x.id));
+    const credit = (me, them) => {
+      const over = x => x.since - rep * x.sinceG;
+      const sorted = me.got.slice().sort((x, y) => over(x) - over(y));
+      const extra = Math.max(0, me.got.length - them.got.length);
+      return sorted.reduce((a, x, i) => a + (i < extra ? Math.max(0, over(x)) : x.since), 0);
+    };
     const grade = (me, them) => {
-      const r = me.got.length, g = them.got.length;
-      const fill = r > g ? { fas: rankFillins(m, me.team, basis, ctx.S), S: x => ex(x, me.team), k: 4 } : null;
-      const undo = applyTrade(me.team.roster, me.got.map(x => x.p), them.got.map(x => x.p), basis, fill).after;
-      const ros = ex(me.team.roster, me.team) - ex(undo, me.team);
-      const games = [...me.got, ...them.got].reduce((a, x) => a + x.sinceG, 0) / (r + g);
-      const sofar = me.since - them.since - (r - g) * rep * games;
+      const roster = me.team.roster, here = p => home.get(p.id) === me.team;
+      const got = me.got.map(x => x.p), gave = them.got.map(x => x.p);
+      const swap = (out, add) => {
+        out = out.filter(here); add = add.filter(p => !here(p));
+        return out.length || add.length ? applyTrade(roster, out, add, basis, out.length > add.length ? fillFor(me.team, ids) : null, true).after : roster;
+      };
+      const ros = ex(swap(gave, got), me.team) - ex(swap(got, gave), me.team);
+      const sofar = credit(me, them) - credit(them, me);
       return { ros, sofar, net: ros + sofar };
     };
     const [a, b] = sides;
@@ -2047,7 +2067,7 @@ export function funStats(m, basis) {
     sides.sort((x, y) => y.net - x.net);
     const margin = sides[0].net - sides[1].net;
     const scale = sides.reduce((acc, s) => acc + Math.abs(s.ros) + s.since, 0) || 1;
-    return { at: d.at, sides, partial: false, margin, share: margin / scale };
+    return { at: d.at, sides, partial: false, guess: d.moves.some(x => x.from == null), margin, share: margin / scale };
   }).sort((x, y) => (y.margin ?? -1) - (x.margin ?? -1));
 
   // Waiver wire heroes: rostered players picked up off waivers / free agency.

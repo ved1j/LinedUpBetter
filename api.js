@@ -73,6 +73,7 @@ export async function fetchPlayerNews(playerId, limit = 4) {
 }
 
 // opts.logs: game logs from an earlier load (see addGameLogs) to reuse instead of refetching.
+// opts.tradeHist: trades already looked up in past rosters (see addTrades).
 export async function loadLeague({ leagueId, season }, opts = {}) {
   season = +season;
   const leagueUrl = `${BASE}/${season}/segments/0/leagues/${leagueId}`;
@@ -91,8 +92,15 @@ export async function loadLeague({ leagueId, season }, opts = {}) {
     getJSON(`${leagueUrl}?view=kona_player_info`, faFilter),
   ]);
   const model = normalize(league, pro, fa, season, leagueId);
+  const feed = fetchTradeFeed(leagueUrl);
   await Promise.all([addInjuryReturns(model, leagueUrl), addMarketData(model, leagueUrl), applyTodaysLineups(model, leagueUrl), addLiveGames(model)]);
-  await addGameLogs(model, leagueUrl, opts.logs || null);
+  const cardTrades = await addGameLogs(model, leagueUrl, opts.logs || null);
+  try {
+    await addTrades(model, leagueUrl, [...await feed, ...cardTrades], opts.tradeHist || {});
+  } catch (e) {
+    console.warn('Trade history unavailable', e);
+    model.trades ||= [];
+  }
   return model;
 }
 
@@ -125,9 +133,11 @@ async function applyTodaysLineups(model, leagueUrl) {
 // card, for every rostered player and the top free agents. The smart blend uses them for
 // recent minutes, outlier games and games cut short. Optional: without them it uses the
 // split averages. Shape: logs[playerId] = [[scoringPeriodId, points, minutes], ...].
+// The cards also list the trades each player was in, returned for addTrades.
 const LOG_PERIODS = 40;
 async function addGameLogs(model, leagueUrl, cached) {
   const players = [...model.teams.flatMap(t => t.roster), ...model.freeAgents.slice(0, 80)];
+  const trades = cached?.trades || [];
   let logs = cached?.logs || null, start = cached?.start || null;
   if (!logs) {
     logs = {};
@@ -142,6 +152,11 @@ async function addGameLogs(model, leagueUrl, cached) {
         for (const e of data.players || []) {
           const pl = e.player;
           if (!pl) continue;
+          for (const t of e.transactions || pl.transactions || []) {
+            if (!/^TRADE_(ACCEPT|UPHOLD)$/.test(t.type) || t.status !== 'EXECUTED') continue;
+            const moves = (t.items || []).filter(x => x.type === 'TRADE').map(x => ({ id: x.playerId, from: x.fromTeamId, to: x.toTeamId }));
+            if (moves.length) trades.push({ at: t.processDate || t.acceptedDate || t.proposedDate, moves });
+          }
           const games = [];
           for (const s of pl.stats || []) {
             if (s.statSplitTypeId !== 5 || s.statSourceId !== 0 || s.seasonId !== model.season || !(s.scoringPeriodId < model.currentSP)) continue;
@@ -161,10 +176,125 @@ async function addGameLogs(model, leagueUrl, cached) {
       logs = {}; start = null;
     }
   }
-  if (!start) return;
+  if (!start) return trades;
   for (const p of players) { p.log = logs[p.id] || null; p.logChecked = true; }
   model.logStart = start;
-  model.gameLogs = { logs, start, at: cached?.at || Date.now(), fresh: !cached };
+  model.gameLogs = { logs, start, trades, at: cached?.at || Date.now(), fresh: !cached };
+  return trades;
+}
+
+// ---- Trades made this season, with everyone who was in them
+// Rosters only show who's still there: a traded player who was later dropped or traded
+// again would vanish from the deal. So the deals come from ESPN's league activity feed and
+// its player cards (either one lists every player and both teams). A trade that rosters
+// show but neither source does is looked up in the rosters from around that day.
+const TRADED = 244; // "traded" in the activity feed
+async function fetchTradeFeed(leagueUrl) {
+  try {
+    const data = await getJSON(`${leagueUrl}/communication/?view=kona_league_communication`, {
+      topics: {
+        filterType: { value: ['ACTIVITY_TRANSACTIONS'] }, limit: 100, limitPerMessageSet: { value: 25 }, offset: 0,
+        sortMessageDate: { sortPriority: 1, sortAsc: false }, sortFor: { sortPriority: 2, sortAsc: false },
+        filterIncludeMessageTypeIds: { value: [TRADED] },
+      },
+    });
+    return (data.topics || []).map(t => ({
+      at: t.date,
+      moves: (t.messages || []).filter(x => x.messageTypeId === TRADED).map(x => ({ id: x.targetId, from: x.from, to: x.to })),
+    }));
+  } catch (e) {
+    console.warn('League activity feed unavailable', e);
+    return [];
+  }
+}
+
+// Sets model.trades = [{ at, moves: [{ id, from, to }] }], newest first (from is null when
+// only rosters know about a deal), and model.tradePlayers: traded players who are no
+// longer on a roster or in the free-agent list.
+export async function addTrades(model, leagueUrl, found, hist = {}) {
+  const teamIds = new Set(model.teams.map(t => t.id));
+  const on = new Map(model.teams.flatMap(t => t.roster.map(p => [p.id, { p, team: t.id }])));
+  const DAY = 864e5, deals = [];
+  const pairOf = x => [x.from, x.to].sort((a, b) => a - b).join('-');
+  const sameMove = (a, b) => a.id === b.id && a.from === b.from && a.to === b.to;
+  // The same deal can come from both sources, or split over two messages: merge it.
+  const add = (at, moves) => {
+    if (!Number.isFinite(at)) return;
+    for (const x of moves) {
+      if (!x.id || !teamIds.has(x.from) || !teamIds.has(x.to) || x.from === x.to) continue;
+      const pair = pairOf(x);
+      let d = deals.find(d => d.pair === pair && Math.abs(d.at - at) <= 10 * DAY && moves.some(y => d.moves.some(z => sameMove(y, z))))
+        || deals.find(d => d.pair === pair && Math.abs(d.at - at) <= 5 * 60e3);
+      if (!d) deals.push(d = { at, pair, moves: [] });
+      d.at = Math.max(d.at, at); // when it went through, not when it was accepted
+      if (!d.moves.some(z => sameMove(x, z))) d.moves.push({ id: x.id, from: x.from, to: x.to });
+    }
+  };
+  for (const t of found) add(t.at, t.moves);
+  // Vetoed or still pending: someone in it never left the team that was trading them.
+  const real = d => !d.moves.some(x => { const o = on.get(x.id); return o && o.team === x.from && o.p.acqDate && o.p.acqDate < d.at; });
+  const known = deals.filter(real);
+  deals.length = 0;
+  deals.push(...known);
+
+  // Players on a roster by trade that no deal explains, grouped by when they arrived.
+  const explained = (p, to) => deals.some(d => Math.abs(d.at - p.acqDate) <= 10 * DAY && d.moves.some(x => x.id === p.id && x.to === to));
+  const groups = [];
+  const arrivals = [...on.values()].filter(x => x.p.acqType === 'TRADE' && x.p.acqDate && !explained(x.p, x.team)).sort((a, b) => a.p.acqDate - b.p.acqDate);
+  for (const x of arrivals) {
+    const g = groups[groups.length - 1];
+    if (g && x.p.acqDate - g.at <= 5 * 60e3) g.items.push(x); else groups.push({ at: x.p.acqDate, items: [x] });
+  }
+  if (groups.length) {
+    const memo = new Map();
+    const rosterOn = sp => {
+      if (!memo.has(sp)) memo.set(sp, getJSON(`${leagueUrl}?view=mRoster&scoringPeriodId=${sp}`).then(d => new Map((d.teams || []).flatMap(t => (t.roster?.entries || []).map(e => [e.playerId, { team: t.id, e }])))));
+      return memo.get(sp);
+    };
+    for (const g of groups.reverse().slice(0, 12)) {
+      try {
+        if (!hist[g.at]) {
+          const sp = Math.floor((g.at - new Date(model.day1 + 'T00:00:00').getTime()) / DAY) + 1;
+          if (sp < 2) continue; // before the season: nothing earlier to compare with
+          const [a, b] = await Promise.all([rosterOn(sp - 1), rosterOn(Math.min(model.currentSP, sp + 1))]);
+          const pairs = new Set(g.items.filter(x => a.has(x.p.id)).map(x => pairOf({ from: a.get(x.p.id).team, to: x.team })));
+          const moves = [];
+          for (const [id, now] of b) {
+            const was = a.get(id);
+            if (!was || was.team === now.team || !pairs.has(pairOf({ from: was.team, to: now.team }))) continue;
+            if (now.e.acquisitionType && now.e.acquisitionType !== 'TRADE') continue;
+            if (now.e.acquisitionDate && Math.abs(now.e.acquisitionDate - g.at) > 5 * 60e3) continue;
+            moves.push({ id, from: was.team, to: now.team });
+          }
+          hist[g.at] = moves;
+        }
+        add(g.at, hist[g.at]);
+      } catch (e) {
+        console.warn("Couldn't look up past rosters for a trade", e);
+      }
+    }
+    // Still unexplained: all we know is who arrived.
+    for (const g of groups) {
+      const rest = g.items.filter(x => !explained(x.p, x.team));
+      if (rest.length) deals.push({ at: g.at, moves: rest.map(x => ({ id: x.p.id, from: null, to: x.team })) });
+    }
+    model.tradeHist = hist;
+  }
+  model.trades = deals.map(({ at, moves }) => ({ at, moves })).sort((a, b) => b.at - a.at);
+
+  // Traded players who've since left every roster and aren't among the top free agents.
+  const have = new Set([...on.keys(), ...model.freeAgents.map(p => p.id)]);
+  const need = [...new Set(model.trades.flatMap(d => d.moves.map(x => x.id)))].filter(id => !have.has(id));
+  model.tradePlayers = [];
+  if (!need.length) return;
+  try {
+    const pts = Object.fromEntries(model.scoring.map(x => [x.statId, x.points]));
+    const data = await getJSON(`${leagueUrl}?view=kona_player_info`, { players: { filterIds: { value: need }, limit: need.length } });
+    model.tradePlayers = (data.players || []).map(e => normPlayer(e.player, { status: e.status, season: model.season, pts })).filter(Boolean);
+    await addInjuryReturns(model, leagueUrl, model.tradePlayers);
+  } catch (e) {
+    console.warn("Couldn't load some traded players", e);
+  }
 }
 
 // Live NBA games today from ESPN's public scoreboard: state (pre / in / post), period,
@@ -220,8 +350,8 @@ async function addMarketData(model, leagueUrl) {
 // Expected return dates only come with ESPN's player-card view, so fetch it once for
 // every injured player in the league and the free-agent pool. Optional: if it fails,
 // projections fall back to status-only rules.
-async function addInjuryReturns(model, leagueUrl) {
-  const injured = [...model.teams.flatMap(t => t.roster), ...model.freeAgents].filter(p => p.injury && p.injury !== 'ACTIVE');
+async function addInjuryReturns(model, leagueUrl, list = null) {
+  const injured = (list || [...model.teams.flatMap(t => t.roster), ...model.freeAgents]).filter(p => p.injury && p.injury !== 'ACTIVE');
   if (!injured.length) return;
   try {
     const data = await getJSON(`${leagueUrl}?view=kona_playercard`, {

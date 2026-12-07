@@ -154,12 +154,25 @@ export function makeDemo() {
       .forEach(p => { p.acqType = 'ADD'; p.acqDate = at(int2(2, currentSP - 1)); });
     t.moves = { adds: adds + int2(0, 14), drops: adds + int2(0, 14), trades: 0, ir: int2(0, 4), lineup: int2(8, 70) };
   }
+  const trades = [];
   for (const [a, b, ga, gb] of [[1, 6, 1, 2], [3, 9, 1, 1], [4, 7, 2, 1]]) {
     const when = at(int2(4, currentSP - 2));
     const pickN = (t, n) => t.roster.filter(p => p.acqType === 'DRAFT' && p.slot !== 13).sort(() => r2() - 0.5).slice(0, n);
-    for (const p of [...pickN(teams[a - 1], ga), ...pickN(teams[b - 1], gb)]) { p.acqType = 'TRADE'; p.acqDate = when; }
+    const gotA = pickN(teams[a - 1], ga), gotB = pickN(teams[b - 1], gb);
+    for (const p of [...gotA, ...gotB]) { p.acqType = 'TRADE'; p.acqDate = when; }
+    trades.push({ at: when, moves: [...gotA.map(p => ({ id: p.id, from: b, to: a })), ...gotB.map(p => ({ id: p.id, from: a, to: b }))] });
     teams[a - 1].moves.trades++; teams[b - 1].moves.trades++;
   }
+  // Two that have moved on since: team 1 also got a player it later dropped, and the
+  // player team 3 got from team 9 had come to team 9 from team 5 in an earlier trade.
+  const dropped = freeAgents.slice().sort((x, y) => y.stats.season.avg - x.stats.season.avg)[2];
+  trades[0].moves.push({ id: dropped.id, from: 6, to: 1 });
+  const flipped = trades[1].moves.find(x => x.to === 3).id;
+  const back = teams[4].roster.find(p => p.acqType === 'DRAFT' && p.slot !== 13);
+  const early = Math.min(trades[1].at - 2 * 864e5, at(6));
+  Object.assign(back, { acqType: 'TRADE', acqDate: early });
+  trades.push({ at: early, moves: [{ id: flipped, from: 5, to: 9 }, { id: back.id, from: 9, to: 5 }] });
+  teams[4].moves.trades++; teams[8].moves.trades++;
 
   // Minutes per split and game logs (separate RNG, so everything above stays the same).
   // Each player gets a usual minutes load, a few games cut short, the odd freak night, and
@@ -193,6 +206,6 @@ export function makeDemo() {
     acqLimit: 4, day1: d1.toLocaleDateString('en-CA'),
     scoringType: 'H2H_POINTS', pointsEstimate: false, playoffRoundLength: 1, playoffSeeding: 'H2H_RECORD',
     scoring: Object.entries(DEFAULT_POINTS).map(([statId, points]) => ({ statId: +statId, points })),
-    teams, matchups, freeAgents, poolFAs: null, proTeams, myTeamId: 1,
+    teams, matchups, freeAgents, poolFAs: null, proTeams, myTeamId: 1, trades, tradePlayers: [],
   };
 }

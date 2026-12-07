@@ -561,7 +561,7 @@ tr.tier td { font-family: var(--display); font-weight: 700; font-size: 10.5px; l
 .trade:first-of-type { border-top: 0; padding-top: 4px; }
 .tr-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
 .tr-sides { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.tr-side { background: var(--surface-2); border-radius: 8px; padding: 9px 11px; min-width: 0; }
+.tr-side { background: var(--surface-2); border-radius: 8px; padding: 9px 11px; min-width: 0; display: flex; flex-direction: column; }
 .tr-side.win { box-shadow: inset 0 0 0 1px var(--volt); }
 .tr-p { display: flex; flex-direction: column; padding: 4px 0; font-size: 13px; line-height: 1.3; }
 .tr-tot { font-family: var(--display); font-weight: 800; font-size: 18px; text-align: right; margin-top: 4px; }
@@ -580,7 +580,7 @@ tr.tier td { font-family: var(--display); font-weight: 700; font-size: 10.5px; l
 .howto b { color: var(--text); font-weight: 600; }
 .tr-say { margin: 0 0 8px; color: var(--muted); }
 .tr-line { display: flex; justify-content: space-between; font-size: 12.5px; padding: 2px 0; color: var(--muted); }
-.tr-lines { margin-top: 6px; border-top: 1px solid var(--line); padding-top: 6px; }
+.tr-lines { margin-top: auto; border-top: 1px solid var(--line); padding-top: 6px; }
 .tr-line.tot { color: var(--text); font-weight: 600; font-size: 13.5px; }
 .tr-line.tot b { font-family: var(--display); font-size: 17px; }
 .card[id^="fun-"] { scroll-margin-top: 52px; }
