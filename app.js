@@ -1034,21 +1034,36 @@ function vLineupCard() {
     <p class="muted small">Based on your ${asOf}, ${dw}'s NBA games and position rules. Changed your lineup on ESPN? Hit ↻ to refresh.</p></section>`;
 }
 
+// Best pickups this week: the day-by-day adds and drops (analysis.weekPickups).
 function vPlanCard() {
   const { an, model: m } = state;
-  const plan = an.plan || [];
+  const plan = an.plan;
   const left = A.addsLeft(m, an.my);
-  const head = `<h3>Streaming plan <span class="r muted small">${m.acqLimit > 0 ? `${left} add${left === 1 ? '' : 's'} left this matchup` : 'no add limit, showing up to 3 moves'}</span></h3>`;
+  const dow = sp => A.fmtDow(A.spDate(m, sp));
+  const head = `<h3>Best pickups this week <span class="r muted small">${m.acqLimit > 0 ? `${left} of ${m.acqLimit} adds left this matchup` : 'no add limit: up to 7 moves'}</span></h3>`;
   const why = an.off || an.skip;
-  if (!plan.length) return `<section class="card">${head}<p class="muted">${why ? `${esc(why.title)}: this week counts for nothing, so no streams.` : 'No add/drop beats your current roster for the rest of this matchup.'}</p></section>`;
-  const total = plan.reduce((a, x) => a + x.gain, 0);
-  return `<section class="card">${head}
-    <ol class="plan">${plan.map((x, i) => `<li><span class="rk">${i + 1}</span>
-      <div class="mv"><span class="tag-add">ADD</span>${pCell(x.add)}</div>
-      <div class="mv"><span class="tag-drop">DROP</span>${pCell(x.drop)}</div>
-      <div class="meta">${x.games}<small> games left</small></div>
-      <div class="gain">+${f0(x.gain)}</div></li>`).join('')}</ol>
-    <p class="muted small">Total ≈ <b>+${f0(total)}</b> projected points this matchup. Each move is picked given the ones before it, and drops only come from your weakest players.</p></section>`;
+  if (why || !plan) return `<section class="card" id="pickups">${head}<p class="muted">${why ? `${esc(why.title)}: this week counts for nothing, so no pickups needed.` : 'No games left this matchup.'}</p></section>`;
+  const blocked = plan.blocked ? `<p class="warnline">${esc(plan.blocked.name)} is healthy on IR: ESPN won't let you add anyone until they're activated or dropped.</p>` : '';
+  if (m.acqLimit > 0 && left <= 0) return `<section class="card" id="pickups">${head}${blocked}<p class="muted">No adds left this matchup. They reset with the next one, so set your best lineup each day.</p></section>`;
+  if (!plan.steps.length) return `<section class="card" id="pickups">${head}${blocked}<p class="muted">No pickup adds points this week: your roster already fills your lineup as well as any free agent would.</p></section>`;
+  const used = plan.steps.length;
+  const ir = plan.ir.length && plan.steps.some(x => x.kind === 'open')
+    ? `<p class="small" style="margin:0 0 8px">First, move ${plan.ir.map(p => `<b>${esc(p.name)}</b>`).join(' and ')} to IR: they're out all week, and it frees a roster spot without using an add.</p>` : '';
+  const dropCell = x => x.kind === 'open' ? '<span class="tag-drop">DROP</span><span class="muted small">nobody: open roster spot</span>'
+    : `<span class="tag-drop">DROP</span>${pCell(x.drop)}${x.kind === 'swap' ? `<small class="muted nowrap">added ${dow(x.drop.addedOn)}</small>` : ''}`;
+  const rows = plan.steps.map(x => `<li><span class="rk day">${dow(x.day)}</span>
+      <div class="mv"><span class="tag-add">ADD</span>${pCell(x.add, x.add.status === 'WAIVERS' ? '<span class="badge b-wv">W</span>' : '')}</div>
+      <div class="mv">${dropCell(x)}</div>
+      <div class="meta">${x.games}<small> game${x.games === 1 ? '' : 's'}</small>${x.cost > 0.5 ? `<br><small class="down" title="What ${esc(x.drop.name)} would still add after this week, over the best free agent you could pick up instead">−${f0(x.cost)} later</small>` : ''}</div>
+      <div class="gain">+${f0(x.pts)}</div></li>`).join('');
+  const wp = plan.wp ? ` · win chance <b>${Math.round(plan.wp.before * 100)}%</b> → <b class="up">${Math.round(plan.wp.after * 100)}%</b>` : '';
+  const costs = plan.steps.filter(x => x.cost > 0.5);
+  return `<section class="card" id="pickups">${head}${blocked}${ir}
+    <ol class="plan">${rows}</ol>
+    <p class="verdict up" style="margin-top:10px">+${f0(plan.after - plan.before)} projected points this week (${f0(plan.before)} → ${f0(plan.after)})${wp}</p>
+    <p class="muted small">Uses ${used} of ${m.acqLimit > 0 ? `your ${left}` : 'your'} add${used === 1 ? '' : 's'}. Make each move on its day, before that day's games: the player you drop stops scoring then.
+      A pickup's spot is streamed again once their games are done.${costs.length ? ` Dropping ${costs.map(x => esc(x.drop.name)).join(' and ')} for good costs about ${f0(costs.reduce((a, x) => a + x.cost, 0))} points after this week, already weighed in.` : ''}
+      W = on waivers: a claim, counted from ${dow(m.currentSP + 2)}.</p></section>`;
 }
 
 function vPlayoffs() {

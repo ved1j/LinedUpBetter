@@ -497,7 +497,7 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
     return {
       p, v, games: m.proTeams[p.proTeamId]?.games || {},
       backSP: !out ? 0 : p.outForSeason || !p.returnSP ? Infinity : p.returnSP,
-      dtd: isDTD(p), star: adjustments.rest && v >= REST_STAR, join: p.joinSP || 0,
+      dtd: isDTD(p), star: adjustments.rest && v >= REST_STAR, join: p.joinSP || 0, leave: p.leaveSP ?? Infinity,
       team: p.proTeamId, me: u && p.proTeamId ? u.own.get(p.id) : null, cv: volOf(p),
     };
   });
@@ -517,7 +517,7 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
       // Already tipped off: only a starter locked into the lineup still scores (the rest of his game).
       const started = isToday && !gameLeft(m, x.p, sp, now);
       if (started && !(x.p.slot != null && x.p.slot < 12)) continue;
-      if (sp < x.join) continue; // assumed pickup not on the team yet
+      if (sp < x.join || sp >= x.leave) continue; // not on the team that day (a pickup not added yet, or dropped)
       if (sp < x.backSP) { if (track && !started) players.get(x.p).out++; continue; }
       let v = x.v;
       if (x.dtd && inCur) v *= 0.8;
@@ -705,36 +705,108 @@ export function lineupCheck(m, team, basis) {
   return { gain: bestLeft - current, start, sit, best: bestLeft, current, why, intoOpen: start.length - needSits };
 }
 
-// ---- Streaming plan: sequence of add/drop moves for the rest of the matchup
-export function streamPlan(m, team, basis, maxAdds) {
-  const rem = remainingSps(m);
-  if (!rem.length || maxAdds <= 0) return [];
-  let roster = team.roster.slice();
-  let base = projectDays(m, roster, rem, basis).total;
-  const pool = m.freeAgents
-    .filter(p => gamesIn(m, p, rem) > 0)
-    .map(p => ({ p, k: value(p, basis) * gamesIn(m, p, rem) }))
-    .sort((a, b) => b.k - a.k).slice(0, 50).map(x => x.p);
-  const added = new Set();
-  const steps = [];
+// ---- Best pickups this week: day-by-day adds and drops within the league's add limit
+// A free agent only scores from the day you add them, and whoever you drop stops scoring
+// that day, so every move has a day (made before that day's games). Moves are picked one
+// at a time, each the one that adds the most points this week given the ones before it.
+// Room for an add comes from:
+//  - an open roster spot, including one freed by moving an injured player to an open IR slot;
+//  - dropping one of your weakest players for good: charged what they'd still be worth
+//    after this week over the best free agent you could pick up instead;
+//  - dropping a pickup made earlier in the plan once their games are done (streaming the
+//    same spot again), charged the same way: a pickup worth keeping stays.
+// Free agents already on the team by then don't count as the "instead".
+// Waiver players (W) need a claim, so they count from CLAIM_DAYS out. One add per move.
+// With opp ({ team, myPts, oppPts }) it also gives the win chance before and after.
+const CLAIM_DAYS = 2;
+export function weekPickups(m, team, basis, maxAdds, opp = null) {
+  const days = remainingSps(m);
+  const res = { steps: [], ir: [], blocked: null, before: 0, after: 0, wp: null };
+  if (!days.length) return res;
+  const cap = rosterSpots(m) || Infinity;
+  let tl = team.roster.slice();
+  // A healthy player sitting on IR locks adds on ESPN until they're activated or dropped.
+  res.blocked = tl.find(p => p.slot === 13 && !isOut(p)) || null;
+  // Injured players out all week can go to an open IR slot (no add needed).
+  const irFree = (m.slotCounts?.[13] || 0) - tl.filter(p => p.slot === 13).length;
+  if (irFree > 0) {
+    res.ir = tl.filter(p => p.slot !== 13 && (p.injury === 'OUT' || p.injury === 'INJURY_RESERVE') && !days.some(sp => availableOn(m, p, sp)))
+      .sort((a, b) => value(b, basis) - value(a, basis)).slice(0, irFree);
+    if (res.ir.length) tl = tl.map(p => (res.ir.includes(p) ? { ...p, slot: 13 } : p));
+  }
+  const total = r => projectDays(m, r, days, basis).total;
+  res.before = res.after = total(team.roster);
+  if (maxAdds <= 0) return res;
+
+  // What dropping a player for good costs: their worth after this week (sampled days,
+  // weighted like everything season-long) over the best free agent you could keep instead.
+  const end = (m.periods[m.currentPeriod] || []).slice(-1)[0] ?? days[days.length - 1];
+  const later = sampleDays(futureDays(m).filter(sp => sp > end), 36);
+  const tw = dayWeights(m, team.id, basis).sp;
+  const S = r => (later.days.length ? projectDays(m, r, later.days, basis, false, tw).total * later.scale : 0);
+  const keepers = faPool(m, basis).filter(p => !m.banned?.has(p.id)).slice(0, 8);
+  const worth = p => (p.outForSeason ? -1 : value(p, basis));
+  const dropCands = tl.filter(p => p.slot !== 13).sort((a, b) => worth(a) - worth(b)).slice(0, 3);
+  const costs = new Map();
+  const costOf = d => {
+    if (!costs.has(d.id)) {
+      const base = S(tl), rest = tl.filter(p => p !== d), have = new Set(tl.map(p => p.id));
+      const best = keepers.filter(fa => !have.has(fa.id)).reduce((a, fa) => Math.max(a, S([...rest, { ...fa, slot: 12 }])), S(rest));
+      costs.set(d.id, Math.max(0, base - best));
+    }
+    return costs.get(d.id);
+  };
+
+  // Free agents with games left this week (from when they can be added), best first.
+  const from = p => (p.status === 'WAIVERS' ? m.currentSP + CLAIM_DAYS : m.currentSP);
+  const pool = m.freeAgents.map(p => ({ p, d: days.filter(sp => sp >= from(p) && gameLeft(m, p, sp) && availableOn(m, p, sp)) }))
+    .filter(x => x.d.length).sort((x, y) => value(y.p, basis) * y.d.length - value(x.p, basis) * x.d.length).slice(0, 25);
+
+  const occ = (r, sp) => r.reduce((a, p) => a + (p.slot !== 13 && (p.joinSP || 0) <= sp && !(p.leaveSP <= sp) ? 1 : 0), 0);
+  const cur = new Map(days.map(sp => [sp, projectDays(m, tl, [sp], basis).total]));
+  const added = new Set(), dropped = new Set();
   for (let k = 0; k < maxAdds; k++) {
-    const drops = roster.filter(p => p.slot !== 13 && !added.has(p.id))
-      .sort((a, b) => value(a, basis) - value(b, basis)).slice(0, 3);
     let best = null;
-    for (const fa of pool) {
-      if (added.has(fa.id)) continue;
-      for (const d of drops) {
-        const gain = projectDays(m, [...roster.filter(p => p !== d), fa], rem, basis).total - base;
-        if (!best || gain > best.gain) best = { add: fa, drop: d, gain };
+    const streamers = tl.filter(p => p.stream && p.leaveSP == null);
+    for (const { p: f, d: fd } of pool) {
+      if (added.has(f.id)) continue;
+      for (const t of fd) {
+        const outs = days.every(sp => sp < t || occ(tl, sp) < cap) ? [null] : [];
+        for (const d of dropCands) if (!dropped.has(d.id)) outs.push(d);
+        for (const s of streamers) if (s.joinSP < t) outs.push(s);
+        for (const o of outs) {
+          // Only the days the newcomer or the player leaving play can change.
+          const aff = days.filter(sp => sp >= t && (gameOn(m, f, sp) || (o && gameOn(m, o, sp))));
+          const r = tl.map(p => (p === o ? { ...p, leaveSP: t } : p));
+          r.push({ ...f, slot: 12, joinSP: t, stream: true });
+          const pts = projectDays(m, r, aff, basis).total - aff.reduce((a, sp) => a + cur.get(sp), 0);
+          const cost = o ? costOf(o) : 0;
+          if (!best || pts - cost > best.gain) best = { f, t, o, r, pts, cost, gain: pts - cost };
+        }
       }
     }
-    if (!best || best.gain < 4) break;
-    steps.push({ ...best, games: gamesIn(m, best.add, rem) });
-    roster = [...roster.filter(p => p !== best.drop), best.add];
-    added.add(best.add.id);
-    base += best.gain;
+    if (!best || best.gain < 3) break;
+    tl = best.r;
+    for (const sp of days) if (sp >= best.t) cur.set(sp, projectDays(m, tl, [sp], basis).total);
+    added.add(best.f.id);
+    if (best.o && !best.o.stream) dropped.add(best.o.id);
+    res.steps.push({ add: best.f, day: best.t, drop: best.o, kind: !best.o ? 'open' : best.o.stream ? 'swap' : 'drop', pts: best.pts, cost: best.cost, gain: best.gain });
   }
-  return steps;
+  // Games each pickup plays while on the team (a later move may drop them again).
+  for (const st of res.steps) {
+    const x = tl.find(p => p.stream && p.id === st.add.id);
+    st.games = days.filter(sp => sp >= st.day && !(x?.leaveSP <= sp) && gameLeft(m, st.add, sp) && availableOn(m, st.add, sp)).length;
+    if (st.kind === 'swap') st.drop = { ...st.drop, addedOn: st.drop.joinSP };
+  }
+  res.steps.sort((a, b) => a.day - b.day);
+  res.after = total(tl);
+  res.cost = res.steps.reduce((a, x) => a + x.cost, 0);
+  if (opp?.team) {
+    const a = projectDays(m, opp.team.roster, days, basis);
+    const wp = r => { const h = projectDays(m, r, days, basis); return phi(((opp.myPts || 0) + h.total - (opp.oppPts || 0) - a.total) / matchupSd(h, a)); };
+    res.wp = { before: wp(team.roster), after: wp(tl) };
+  }
+  return res;
 }
 
 export function addsLeft(m, team) {
@@ -1304,11 +1376,12 @@ export function analyze(m, basis = 'smart') {
       down.slice(0, 3).map(x => `${x.p.name} ${Math.round((x.factor - 1) * 100)}%${why(x) ? ` (${why(x)} back)` : ''}`).join(', ') + '.');
   }
 
-  const plan = quiet ? [] : streamPlan(m, my, basis, addsLeft(m, my));
-  if (plan.length) {
-    const total = plan.reduce((a, x) => a + x.gain, 0);
-    note('good', 'Stream', `Streaming plan: +${Math.round(total)} pts this week`,
-      plan.map(x => `add ${x.add.name} for ${x.drop.name}`).join(', then ') + '. Details on the Waivers tab.');
+  // Best pickups this week, within the league's add limit (no limit: up to 7 moves).
+  const plan = quiet ? null : weekPickups(m, my, basis, m.acqLimit > 0 ? addsLeft(m, my) : 7,
+    matchup && !matchup.bye ? { team: matchup.opp, myPts: matchup.myPts, oppPts: matchup.oppPts } : null);
+  if (plan?.steps.length) {
+    note('good', 'Stream', `Best pickups this week: +${Math.round(plan.after - plan.before)} pts`,
+      plan.steps.map(x => `${fmtDow(spDate(m, x.day))}: add ${x.add.name} for ${x.drop ? x.drop.name : 'an open spot'}`).join('; ') + '. Details on the Waivers tab.');
   }
   if (drop) {
     const bestRos = waivers.filter(w => !isOut(w.p)).sort((a, b) => b.v - a.v)[0];

@@ -289,7 +289,7 @@ textarea:focus { outline: none; border-color: var(--volt); }
 
 /* ---------- streaming plan */
 .plan { list-style: none; margin: 0; padding: 0; }
-.plan li { display: grid; grid-template-columns: 20px 1fr 1fr auto 56px; gap: 12px; align-items: center; padding: 9px 0; border-top: 1px solid var(--line); }
+.plan li { display: grid; grid-template-columns: 34px 1fr 1fr auto 56px; gap: 12px; align-items: center; padding: 9px 0; border-top: 1px solid var(--line); }
 .plan li:first-child { border-top: 0; padding-top: 2px; }
 .plan .rk { font-family: var(--display); font-weight: 700; color: var(--dim); }
 .plan .meta { text-align: right; font-size: 12px; }
@@ -654,3 +654,8 @@ table.mdx-days td:first-child { min-width: 64px; }
 #wiq { width: 100%; margin: 4px 0 6px; }
 .wilist .pick { padding: 6px 0; }
 #whatif { scroll-margin-top: 52px; }
+
+/* Best pickups this week */
+.plan .rk.day { font-size: 12px; letter-spacing: .04em; text-transform: uppercase; color: var(--volt); }
+.plan .mv small.nowrap { white-space: nowrap; }
+#pickups { scroll-margin-top: 52px; }
