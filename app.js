@@ -1559,6 +1559,7 @@ function gameChip(p, sp, plan) {
     if (p.slot != null && p.slot < 12) { st = 'st'; tip += ' · started (locked in)'; } else tip += ' · tipped off on the bench';
   } else if (plan?.[sp] && A.gameLeft(m, p, sp)) {
     if (sp < (p.joinSP || 0)) tip += ' · before the assumed pickup';
+    else if (p.slot === 13 && m.periods[m.currentPeriod]?.includes(sp)) { st = 'inj'; tip += ' · on IR: doesn’t score unless activated'; }
     else if (!A.availableOn(m, p, sp)) { st = 'inj'; tip += ` · out (${A.returnLabel(p)})`; }
     else if (plan[sp].has(p.id)) { st = 'st'; tip += ' · starts'; }
     else { st = 'bn'; tip += ' · sits: lineup full that day'; }

@@ -438,8 +438,10 @@ export function fillLineup(players, slots, key = slots.join(',')) {
 }
 
 // Simulates each day: healthy players with a game fill the league's starting slots,
-// respecting position eligibility. Injured players (including anyone in an IR slot)
-// count from the day they're expected back. With track=true it also tallies, per
+// respecting position eligibility. Injured players count from the day they're expected
+// back. A player sitting in an IR slot scores nothing this matchup: getting him back in
+// the lineup means activating him, which takes a roster spot you'd have to clear. In
+// later matchups he counts from the day he's expected back, as you'd activate him then. With track=true it also tallies, per
 // player, games started / benched / missed injured and points, and points per slot.
 // `w` (a team's dayWeights) scales each day's points by how much it counts for that
 // team: 0 on bye weeks, so those days are skipped entirely.
@@ -497,7 +499,7 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
     return {
       p, v, games: m.proTeams[p.proTeamId]?.games || {},
       backSP: !out ? 0 : p.outForSeason || !p.returnSP ? Infinity : p.returnSP,
-      dtd: isDTD(p), star: adjustments.rest && v >= REST_STAR, join: p.joinSP || 0, leave: p.leaveSP ?? Infinity,
+      dtd: isDTD(p), star: adjustments.rest && v >= REST_STAR, join: p.joinSP || 0, leave: p.leaveSP ?? Infinity, ir: p.slot === 13,
       team: p.proTeamId, me: u && p.proTeamId ? u.own.get(p.id) : null, cv: volOf(p),
     };
   });
@@ -518,6 +520,7 @@ export function projectDays(m, roster, sps, basis, track = false, w = null) {
       const started = isToday && !gameLeft(m, x.p, sp, now);
       if (started && !(x.p.slot != null && x.p.slot < 12)) continue;
       if (sp < x.join || sp >= x.leave) continue; // not on the team that day (a pickup not added yet, or dropped)
+      if (x.ir && inCur) { if (track && !started) players.get(x.p).out++; continue; } // on IR this matchup
       if (sp < x.backSP) { if (track && !started) players.get(x.p).out++; continue; }
       let v = x.v;
       if (x.dtd && inCur) v *= 0.8;
