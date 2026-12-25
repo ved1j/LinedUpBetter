@@ -485,6 +485,7 @@ function normalize(L, P, F, season, leagueId) {
     scoring: Object.entries(pts).map(([statId, points]) => ({ statId: +statId, points })).filter(x => x.points),
     playoffRoundLength: sched.playoffMatchupPeriodLength || 1,
     playoffSeeding: sched.playoffSeedingRule || '',
+    playoffReseed: !!sched.playoffReseed,
     day1,
     teams,
     matchups,

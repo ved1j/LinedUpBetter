@@ -817,41 +817,144 @@ export function addsLeft(m, team) {
   return Math.max(0, m.acqLimit - (team.acq?.[m.currentPeriod] || 0));
 }
 
-// ---- Playoff odds: Monte Carlo over the remaining regular-season matchups
-// With trackId, also records for each of that team's remaining matchups how often it
-// makes the playoffs after winning vs losing it (the matchups that matter most).
-export function playoffOdds(m, basis, sims = 3000, trackId = null) {
+// Remaining regular-season matchups, projected: { h, a, wp (home win chance), hp, ap }.
+function seasonGames(m, basis) {
   const left = m.matchups.filter(x => x.period >= m.currentPeriod && x.period <= m.regularPeriods && x.home && x.away);
   const team = id => m.teams.find(t => t.id === id);
   const games = left.map(x => {
     const pr = projectMatchup(m, x.period, team(x.home.teamId), team(x.away.teamId), basis, x.home.pts, x.away.pts);
     return { h: x.home.teamId, a: x.away.teamId, wp: pr.winProb, hp: pr.homeProj, ap: pr.awayProj };
   });
+  return { left, games };
+}
+const rng = seed => () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+
+// ---- Fantasy playoff bracket
+// Standard seeding: 1 v 8, 4 v 5, 2 v 7, 3 v 6 (top seeds get the byes when the field
+// isn't a power of two). Leagues that reseed pair the best seed left with the worst.
+const seedOrder = n => { let o = [1]; while (o.length < n) { const k = o.length * 2 + 1; o = o.flatMap(s => [s, k - s]); } return o; };
+// Everything needed to play a bracket out: win chances come from each team's projected
+// score that round (current roster, NBA schedule, injuries), like any other matchup.
+// Rounds ESPN has already drawn use the real pairings, scores and winners. Null when the
+// league has no playoff weeks on the calendar.
+function bracketCtx(m, basis) {
+  const n = Math.min(m.playoffTeamCount || 4, m.teams.length), size = 2 ** Math.ceil(Math.log2(n));
+  const ids = playoffPeriods(m).slice(0, Math.log2(size));
+  if (n < 2 || !ids.length) return null;
+  const rounds = Array.from({ length: Math.log2(size) }, (_, r) => ids[r] ?? ids[ids.length - 1]);
+  const real = rounds.map((id, r) => (ids[r] ? m.matchups.filter(x => x.period === id && inBracket(x) && realGame(x)) : []));
+  const proj = new Map(), pair = new Map();
+  const strength = (id, r) => {
+    const k = `${id}:${r}`;
+    if (!proj.has(k)) proj.set(k, projectDays(m, m.teams.find(t => t.id === id).roster, daysLeft(m, rounds[r]), basis));
+    return proj.get(k);
+  };
+  // Chance team a beats team b in round r.
+  const winP = (a, b, r) => {
+    const k = `${a}:${b}:${r}`;
+    let w = pair.get(k);
+    if (w === undefined) {
+      const x = real[r].find(g => hasTeam(g, a) && hasTeam(g, b));
+      const home = x?.home.teamId === a;
+      if (x && (x.winner === 'HOME' || x.winner === 'AWAY')) w = (x.winner === 'HOME') === home ? 1 : 0;
+      else {
+        const A = strength(a, r), B = strength(b, r);
+        const lead = x ? ((home ? x.home : x.away).pts || 0) - ((home ? x.away : x.home).pts || 0) : 0;
+        w = phi((lead + A.total - B.total) / matchupSd(A, B));
+      }
+      pair.set(k, w); pair.set(`${b}:${a}:${r}`, 1 - w);
+    }
+    return w;
+  };
+  return { n, size, rounds, real, winP, strength, reseed: !!m.playoffReseed };
+}
+// Plays one bracket for a seeding (team ids, best first). `wins(a, b, p, r)` decides each
+// game; `onGame(r, a, b, winner, p)` sees every pairing (b is null for a bye).
+function playBracket(c, order, wins, onGame = null) {
+  let alive = seedOrder(c.size).map((seed, pos) => ({ id: seed <= c.n ? order[seed - 1] : null, seed, pos }));
+  for (let r = 0; r < c.rounds.length; r++) {
+    let pairs = null;
+    if (c.real[r].length) {
+      // ESPN has drawn this round: its pairings, and anyone without a game has a bye.
+      const byId = new Map(alive.filter(x => x.id != null).map(x => [x.id, x])), used = new Set();
+      pairs = [];
+      for (const g of c.real[r]) {
+        const a = byId.get(g.home.teamId), b = byId.get(g.away.teamId);
+        if (a && b) { pairs.push(a.seed < b.seed ? [a, b] : [b, a]); used.add(a).add(b); }
+      }
+      for (const x of byId.values()) if (!used.has(x)) pairs.push([x, null]);
+      if (pairs.length !== c.size / 2 ** (r + 1)) pairs = null;
+    }
+    if (!pairs) {
+      alive.sort((a, b) => (c.reseed && r > 0 ? a.seed - b.seed : a.pos - b.pos));
+      const k = alive.length;
+      pairs = Array.from({ length: k / 2 }, (_, i) => (c.reseed && r > 0 ? [alive[i], alive[k - 1 - i]] : [alive[2 * i], alive[2 * i + 1]]));
+    }
+    alive = pairs.map(([a, b]) => {
+      const bye = !b || b.id == null ? a : a.id == null ? b : null;
+      let w = bye, p = 1;
+      if (!bye) { p = c.winP(a.id, b.id, r); w = wins(a, b, p, r) ? a : b; }
+      onGame?.(r, bye || a, bye ? null : b, w, p);
+      return { ...w, pos: Math.min(a.pos, b ? b.pos : a.pos) };
+    });
+  }
+  return alive[0].id;
+}
+// The bracket if the standings finish as projected and every favorite wins, with each
+// game's win chance: { rounds: [{ period, games: [{ a, b, winner, p, done }] }], champion }.
+export function projectedBracket(m, basis, odds) {
+  const c = bracketCtx(m, basis);
+  if (!c) return null;
+  const order = m.teams.map(t => t.id).sort((a, b) => odds.teams[a].seed - odds.teams[b].seed);
+  const rounds = c.rounds.map(period => ({ period, games: [] }));
+  const champion = playBracket(c, order, (a, b, p) => p >= 0.5, (r, a, b, w, p) =>
+    rounds[r].games.push({ a, b, winner: w.id, p, pos: b ? Math.min(a.pos, b.pos) : a.pos, done: !!b && (p === 0 || p === 1),
+      aProj: b ? c.strength(a.id, r).total : null, bProj: b ? c.strength(b.id, r).total : null }));
+  for (const r of rounds) r.games.sort((x, y) => x.pos - y.pos);
+  return { rounds, champion, drawn: c.real.some(g => g.length), reseed: c.reseed };
+}
+
+// ---- Playoff odds: Monte Carlo over the remaining regular-season matchups, then the
+// fantasy playoff bracket (title = wins it all, final = reaches the last round).
+// With trackId, also records for each of that team's remaining matchups how often it
+// makes the playoffs after winning vs losing it (the matchups that matter most).
+export function playoffOdds(m, basis, sims = 3000, trackId = null) {
+  const team = id => m.teams.find(t => t.id === id);
+  const { left, games } = seasonGames(m, basis);
   const n = m.playoffTeamCount || 4;
   const pow2 = 2 ** Math.ceil(Math.log2(n));
   const byes = n === pow2 ? 0 : pow2 - n;
   const ids = m.teams.map(t => t.id);
-  const res = Object.fromEntries(ids.map(id => [id, { playoff: 0, bye: 0, seed: 0, expW: team(id).wins, expL: team(id).losses }]));
+  const res = Object.fromEntries(ids.map(id => [id, { playoff: 0, bye: 0, seed: 0, final: 0, title: 0, expW: team(id).wins, expL: team(id).losses }]));
   const pf0 = Object.fromEntries(m.teams.map(t => [t.id, t.pf]));
   for (const g of games) {
     res[g.h].expW += g.wp; res[g.h].expL += 1 - g.wp;
     res[g.a].expW += 1 - g.wp; res[g.a].expL += g.wp;
     pf0[g.h] += g.hp; pf0[g.a] += g.ap;
   }
-  let seed = 12345;
-  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+  const rnd = rng(12345), rndPo = rng(777);
+  const bracket = bracketCtx(m, basis);
+  const last = bracket ? bracket.rounds.length - 1 : 0;
+  // Regular season over: ESPN's own seeds (with its tiebreakers) set the bracket.
+  const seeded = !games.length && m.teams.every(t => t.seed) ? ids.slice().sort((a, b) => team(a).seed - team(b).seed) : null;
   const mine = trackId == null ? [] : games.map((g, i) => (g.h === trackId || g.a === trackId ? i : -1)).filter(i => i >= 0);
   const lev = mine.map(() => ({ win: 0, inWin: 0, inLoss: 0 }));
   const won = new Array(games.length);
   for (let s = 0; s < sims; s++) {
     const w = Object.fromEntries(m.teams.map(t => [t.id, t.wins]));
     games.forEach((g, i) => { const hw = rnd() < g.wp; won[i] = hw; w[hw ? g.h : g.a]++; });
-    const order = ids.slice().sort((a, b) => w[b] - w[a] || pf0[b] - pf0[a] + (rnd() - 0.5) * 60);
+    const order = seeded || ids.slice().sort((a, b) => w[b] - w[a] || pf0[b] - pf0[a] + (rnd() - 0.5) * 60);
     order.forEach((id, i) => {
       if (i < n) res[id].playoff++;
       if (i < byes) res[id].bye++;
       res[id].seed += i + 1;
     });
+    if (bracket) {
+      const champ = playBracket(bracket, order, (a, b, p) => rndPo() < p, (r, a, b) => {
+        if (r === last) { res[a.id].final++; if (b) res[b.id].final++; }
+      });
+      res[champ].title++;
+    }
     if (mine.length) {
       const made = order.indexOf(trackId) < n;
       mine.forEach((gi, k) => {
@@ -862,13 +965,130 @@ export function playoffOdds(m, basis, sims = 3000, trackId = null) {
   }
   for (const id of ids) {
     res[id].playoff /= sims; res[id].bye /= sims; res[id].seed /= sims;
+    res[id].final /= sims; res[id].title /= sims;
   }
   const leverage = mine.map((gi, k) => {
     const g = left[gi], x = lev[k];
     const ifWin = x.win ? x.inWin / x.win : 0, ifLoss = sims - x.win ? x.inLoss / (sims - x.win) : 0;
     return { period: g.period, opp: team(g.home.teamId === trackId ? g.away.teamId : g.home.teamId), wp: x.win / sims, ifWin, ifLoss, swing: ifWin - ifLoss };
   });
-  return { teams: res, byes, simulated: games.length, leverage };
+  return { teams: res, byes, simulated: games.length, leverage, hasTitle: !!bracket,
+    // What's already certain, so 0% and 100% can be told apart from "never in 3,000 tries".
+    sure: { playoff: !games.length, bracket: !!bracket?.real.some(g => g.length), final: !!bracket?.real[last].length, title: !!bracket?.real[last].some(x => x.winner === 'HOME' || x.winner === 'AWAY') } };
+}
+
+// ---- Who to root for this week
+// How every matchup this week moves one team's odds. Each simulated season is scored
+// twice per matchup, once with each side winning and everything else the same, so even
+// small effects show up cleanly. Measured on playoff odds while this week can still move
+// those, else on the first-round bye, else on average finish.
+// Returns { metric, now, best, worst, games: [{ home, away, mine, wp, root, swing }] }:
+// `best` / `worst` = the odds if every result this week goes your way / against you.
+export function rootingGuide(m, basis, teamId, sims = 4000) {
+  const { left, games } = seasonGames(m, basis);
+  const live = games.map((g, i) => i).filter(i => left[i].period === m.currentPeriod);
+  if (!live.length) return null;
+  const team = id => m.teams.find(t => t.id === id);
+  const ids = m.teams.map(t => t.id), others = ids.filter(id => id !== teamId);
+  const n = m.playoffTeamCount || 4, byes = playoffByes(m);
+  const pf = Object.fromEntries(m.teams.map(t => [t.id, t.pf]));
+  for (const g of games) { pf[g.h] += g.hp; pf[g.a] += g.ap; }
+  const tally = () => ({ playoff: 0, bye: 0, seed: 0 });
+  const add = (t, rank) => { if (rank <= n) t.playoff++; if (rank <= byes) t.bye++; t.seed += rank; };
+  // Runs every simulated season; each(w, rank, result) sees the wins without this week's games.
+  const run = each => {
+    const rnd = rng(4242);
+    for (let s = 0; s < sims; s++) {
+      const w = Object.fromEntries(m.teams.map(t => [t.id, t.wins]));
+      const result = {};
+      games.forEach((g, i) => { const hw = rnd() < g.wp; if (left[i].period === m.currentPeriod) result[i] = hw; else w[hw ? g.h : g.a]++; });
+      const tb = Object.fromEntries(ids.map(id => [id, pf[id] + (rnd() - 0.5) * 60]));
+      const rank = res => {
+        const won = {};
+        for (const i of live) { const id = res[i] ? games[i].h : games[i].a; won[id] = 1; }
+        const me = w[teamId] + (won[teamId] || 0);
+        let r = 1;
+        for (const id of others) { const x = w[id] + (won[id] || 0); if (x > me || (x === me && tb[id] > tb[teamId])) r++; }
+        return r;
+      };
+      each(rank, result);
+    }
+  };
+  const now = tally(), ifH = live.map(tally), ifA = live.map(tally);
+  run((rank, result) => {
+    add(now, rank(result));
+    live.forEach((i, k) => {
+      const other = rank({ ...result, [i]: !result[i] }), same = rank(result);
+      add(ifH[k], result[i] ? same : other); add(ifA[k], result[i] ? other : same);
+    });
+  });
+  // For each measure: how much a home win helps in each matchup, and the odds with every
+  // result going your way / against you (finish breaks ties: a lower number is better).
+  const gain = (key, k) => (key === 'seed' ? -1 : 1) * (ifH[k][key] - ifA[k][key]) / sims;
+  const look = key => ({ key, up: live.map((i, k) => gain(key, k)), best: tally(), worst: tally() });
+  const looks = [look('playoff'), ...(byes ? [look('bye')] : []), look('seed')];
+  run((rank, result) => {
+    for (const l of looks) {
+      const good = {}, bad = {};
+      live.forEach((i, k) => { const d = l.up[k] || gain('seed', k); good[i] = d ? d > 0 : result[i]; bad[i] = d ? d < 0 : result[i]; });
+      add(l.best, rank(good)); add(l.worst, rank(bad));
+    }
+  });
+  // The first measure this week can still move, even if it takes every result.
+  const { key: metric, up, best, worst } = looks.find(l => l.key === 'seed' || (l.best[l.key] - l.worst[l.key]) / sims >= 0.03);
+  return {
+    metric, now: now[metric] / sims, best: best[metric] / sims, worst: worst[metric] / sims,
+    games: live.map((i, k) => {
+      const g = games[i];
+      return { home: team(g.h), away: team(g.a), mine: g.h === teamId || g.a === teamId, wp: g.wp, swing: Math.abs(up[k]), root: up[k] >= 0 ? team(g.h) : team(g.a) };
+    }).sort((a, b) => b.mine - a.mine || b.swing - a.swing),
+  };
+}
+
+// ---- How this week could go
+// The live matchup from one team's side: the spread of possible final margins (its area
+// above zero is the win chance), the win chance as the week went on, the pace needed, and
+// the players whose hot or cold week moves the win chance most.
+export function weekOutlook(m, teamId, basis) {
+  const x = m.matchups.find(g => g.period === m.currentPeriod && hasTeam(g, teamId) && realGame(g));
+  const days = m.periods[m.currentPeriod] || [], rem = remainingSps(m);
+  if (!x || !rem.length) return null;
+  const mine = x.home.teamId === teamId ? x.home : x.away, theirs = mine === x.home ? x.away : x.home;
+  const me = m.teams.find(t => t.id === teamId), opp = m.teams.find(t => t.id === theirs.teamId);
+  const H = projectDays(m, me.roster, rem, basis, true), O = projectDays(m, opp.roster, rem, basis, true);
+  const margin = (mine.pts || 0) + H.total - (theirs.pts || 0) - O.total, sd = matchupSd(H, O);
+  const wp = phi(margin / sd);
+
+  // Win chance going into each day so far: the score then, plus a full projection of the
+  // days after it (today's rosters and injuries). currentSP + ½ makes no day "today", so
+  // games already played or underway are projected in full, as they were beforehand.
+  const past = days.filter(sp => sp < m.currentSP), path = [];
+  if (!past.length || (mine.byDay && theirs.byDay)) {
+    const then = { ...m, currentSP: m.currentSP + 0.5, live: null };
+    let a = 0, b = 0;
+    for (const sp of past.concat(rem[0])) {
+      if (sp === rem[0] && past.length) break; // "now" covers it
+      const left = days.filter(d => d >= sp);
+      const h = projectDays(then, me.roster, left, basis), o = projectDays(then, opp.roster, left, basis);
+      path.push({ sp, wp: phi((a + h.total - b - o.total) / matchupSd(h, o)), my: a, opp: b });
+      a += mine.byDay?.[sp] || 0; b += theirs.byDay?.[sp] || 0;
+    }
+  }
+  path.push({ now: true, sp: m.currentSP, wp, my: mine.pts || 0, opp: theirs.pts || 0 });
+
+  // A hot or cold week = one standard deviation over a player's games left.
+  const swing = (r, sign) => [...r.players.entries()].filter(([, t]) => t.pts > 0).map(([p, t]) => {
+    const d = volOf(p) * t.pts / Math.sqrt(Math.max(1, t.g));
+    const s2 = Math.sqrt(Math.max(1, sd * sd - d * d));
+    return { p, games: t.g, pts: t.pts, d, hot: phi((margin + sign * d) / s2), cold: phi((margin - sign * d) / s2) };
+  }).sort((a, b) => b.d - a.d).slice(0, 3);
+  const g = H.games + H.live;
+  return {
+    opp, margin, sd, wp, path, lo: margin - 1.2816 * sd, hi: margin + 1.2816 * sd,
+    mine: swing(H, 1), theirs: swing(O, -1),
+    // Points per game over the games left to finish level with their projection.
+    pace: g >= 1 ? { games: Math.round(g), need: ((theirs.pts || 0) + O.total - (mine.pts || 0)) / g, proj: H.total / g } : null,
+  };
 }
 
 // ---- Trade value ("name value")

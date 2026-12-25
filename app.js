@@ -60,6 +60,13 @@ const noteOf = id => state.pnotes[id]?.note || '';
 const injCalls = () => Object.fromEntries(Object.entries(state.pnotes).filter(([, n]) => n.inj?.mode).map(([id, n]) => [id, n.inj]));
 const savePNotes = () => { state.pv = (state.pv || 0) + 1; return store.set(`pnotes:${leagueKey()}`, state.pnotes); };
 const pct = x => (Number.isFinite(x) ? `${Math.min(99, Math.max(1, Math.round(x * 100)))}%` : '–');
+// For simulated odds: 0% and 100% only when it's certain (`no` / `yes`), else "<1%" and ">99%".
+const podds = (x, no = false, yes = false) => (!Number.isFinite(x) ? '–' : x <= 0 && no ? '0%' : x < 0.01 ? '<1%' : x >= 1 && yes ? '100%' : x > 0.99 ? '>99%' : `${Math.round(x * 100)}%`);
+// One team's odds as text: make the playoffs, reach the final, win it all.
+const teamOdds = (odds, id) => {
+  const o = odds.teams[id], s = odds.sure;
+  return { playoff: podds(o.playoff, s.playoff, s.playoff), final: podds(o.final, s.bracket, s.final), title: podds(o.title, s.title || (s.bracket && !o.final), s.title) };
+};
 const STAR = '<span class="star" title="Starred">★</span>';
 const FRESH_NEWS_MS = 24 * 3600e3;
 const hasFreshNews = p => p.newsAt && Date.now() - p.newsAt < FRESH_NEWS_MS;
@@ -222,7 +229,7 @@ async function load(force = false) {
     let model;
     if (s.demo) model = makeDemo();
     else {
-      const key = `cache:v12:${s.leagueId}:${s.season}`; // bump when the parser changes
+      const key = `cache:v13:${s.leagueId}:${s.season}`; // bump when the parser changes
       const c = force ? null : await store.get(key);
       if (c && Date.now() - c.at < CACHE_MS) model = c.model;
       else {
@@ -376,6 +383,7 @@ function vHeader() {
     <div class="spacer"></div>
     ${m ? `<label class="basis" title="How projected points per game (Proj/G) are calculated. Avg is always the real season average."><span>Proj</span><select data-act="basis">${opts}</select></label>` : ''}
     ${m?.fetchedAt ? `<span class="upd" title="Last loaded from ESPN">${ago(m.fetchedAt)}</span>` : ''}
+    ${m ? `<button class="ghost" data-act="search" title="Search players, teams and pages (⌘K, Ctrl+K or /)" aria-label="Search">${ICON.search}</button>` : ''}
     <button class="ghost" data-act="refresh" title="Refresh from ESPN (R)" aria-label="Refresh">${ICON.refresh}</button>
     ${isExt && !full ? `<button class="ghost" data-act="expand" title="Open in a full tab" aria-label="Open full view">${ICON.expand}</button>` : ''}
   </header>
@@ -398,6 +406,7 @@ function vTeamPicker() {
 }
 
 const ICON = {
+  search: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>',
   expand: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M10 20H4v-6"/><path d="M20 4l-7 7"/><path d="M4 20l7-7"/></svg>',
 };
@@ -409,11 +418,13 @@ function vOverview() {
   const sorted = standings();
   const rank = sorted.findIndex(t => t.id === my.id) + 1;
   const gp = my.wins + my.losses + my.ties;
+  const odds = getOdds(), o = teamOdds(odds, my.id);
   const strip = `<div class="strip">
     <div><span class="k">Record</span><span class="v">${my.wins}-${my.losses}${my.ties ? '-' + my.ties : ''}</span></div>
     <div><span class="k">Standing</span><span class="v">${rank}<small>/${m.teams.length}</small></span></div>
     <div><span class="k">Avg / week</span><span class="v">${gp ? f0(my.pf / gp) : '–'}</span></div>
     <div><span class="k">__GLABEL__</span><span class="v">__GVAL__</span></div>
+    ${odds.hasTitle ? `<div class="go" data-tab="playoffs" title="Chance to win the league: ${o.playoff} to make the playoffs, ${o.final} to reach the final. Click for the bracket."><span class="k">Title odds</span><span class="v">${o.title}</span></div>` : ''}
   </div>`;
   return vBoard(strip) + vOverviewBody();
 }
@@ -478,7 +489,66 @@ function vOverviewBody() {
       <button class="link" data-tab="waivers">Full waiver wire →</button>
     </section>
   </div>`;
-  return h + vDayByDay() + vRosterNews();
+  return h + vWeekOdds() + vDayByDay() + vRosterNews();
+}
+
+// How this week could go: the spread of final margins (shaded = you win), the win chance
+// day by day so far, and the players whose hot or cold week moves it most.
+function vWeekOdds() {
+  const { an, model: m } = state;
+  if (!an.matchup || an.matchup.bye) return '';
+  const w = memo('week', () => A.weekOutlook(m, an.my.id, state.settings.basis));
+  if (!w || (!w.mine.length && !w.theirs.length)) return '';
+  const by = x => `${x >= 0 ? 'win' : 'lose'} by ${f0(Math.abs(x))}`, bying = x => `${x >= 0 ? 'winning' : 'losing'} by ${f0(Math.abs(x))}`;
+
+  // Margin curve: a bell around the projected margin; the area right of zero = win chance.
+  const W = 400, H = 118, base = 96;
+  const lo = Math.min(-w.sd * 0.5, w.margin - 2.8 * w.sd), hi = Math.max(w.sd * 0.5, w.margin + 2.8 * w.sd);
+  const X = v => (v - lo) / (hi - lo) * W, Y = v => base - 80 * Math.exp(-0.5 * ((v - w.margin) / w.sd) ** 2);
+  const area = (a, b) => {
+    if (b <= a) return '';
+    const pts = Array.from({ length: 41 }, (_, i) => a + (b - a) * i / 40);
+    return `M${X(a).toFixed(1)} ${base}` + pts.map(v => `L${X(v).toFixed(1)} ${Y(v).toFixed(1)}`).join('') + `L${X(b).toFixed(1)} ${base}Z`;
+  };
+  const anchor = x => (x < 70 ? 'start' : x > W - 70 ? 'end' : 'middle');
+  const zx = X(0), mx = X(w.margin);
+  const curve = `<svg class="wk-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Projected final margin: most likely you ${by(w.margin)}; ${pct(w.wp)} chance you win">
+      <path class="lose" d="${area(lo, 0)}"/><path class="win" d="${area(0, hi)}"/>
+      <line class="zero" x1="${zx.toFixed(1)}" x2="${zx.toFixed(1)}" y1="8" y2="${base}"/>
+      <line class="mean" x1="${mx.toFixed(1)}" x2="${mx.toFixed(1)}" y1="${Y(w.margin).toFixed(1)}" y2="${base}"/>
+      ${Math.abs(zx - mx) > 58 ? `<text x="${zx.toFixed(1)}" y="${H - 6}" text-anchor="${anchor(zx)}">even</text>` : ''}
+      <text class="b" x="${mx.toFixed(1)}" y="${H - 6}" text-anchor="${anchor(mx)}">${by(w.margin)}</text></svg>`;
+
+  // Win chance at the start of each day so far, then now.
+  const P = w.path, n = P.length, PW = 400, pb = 92, pt = 14;
+  const px = i => (n < 2 ? PW / 2 : 22 + (PW - 44) * i / (n - 1)), py = v => pb - (pb - pt) * v;
+  const line = P.map((d, i) => `${i ? 'L' : 'M'}${px(i).toFixed(1)} ${py(d.wp).toFixed(1)}`).join('');
+  const path = n < 2 ? '<p class="muted small">ESPN hasn’t sent daily scores for this matchup, so there’s no history to draw yet.</p>'
+    : `<svg class="wk-svg" viewBox="0 0 ${PW} ${H}" role="img" aria-label="Win chance so far: ${P.map(d => pct(d.wp)).join(', ')}">
+      <line class="half" x1="0" x2="${PW}" y1="${py(0.5)}" y2="${py(0.5)}"/>
+      <path class="fill" d="${line}L${px(n - 1).toFixed(1)} ${pb}L${px(0).toFixed(1)} ${pb}Z"/><path class="line" d="${line}"/>
+      ${P.map((d, i) => `<g><title>${d.now ? 'Now' : `Going into ${A.fmtDow(A.spDate(m, d.sp))}`}: ${pct(d.wp)} (${f0(d.my)}–${f0(d.opp)})</title>
+        <circle class="${d.now ? 'now' : ''}" cx="${px(i).toFixed(1)}" cy="${py(d.wp).toFixed(1)}" r="${d.now ? 5 : 3}"/>
+        <text class="${d.now ? 'b' : ''}" x="${px(i).toFixed(1)}" y="${(py(d.wp) + (d.wp > 0.82 ? 17 : -9)).toFixed(1)}" text-anchor="middle">${pct(d.wp)}</text>
+        <text x="${px(i).toFixed(1)}" y="${H - 6}" text-anchor="middle">${d.now ? 'now' : A.fmtDow(A.spDate(m, d.sp))}</text></g>`).join('')}</svg>`;
+
+  const row = x => `<div class="swp">${pCell(x.p)}<span class="small muted">${x.games} game${x.games === 1 ? '' : 's'}</span>
+      <span class="sw-r" title="Your win chance if their week runs cold or hot (one standard deviation, from their own game-to-game swings)"><small>cold</small> ${pct(x.cold)} <small>hot</small> <b class="${x.hot >= x.cold ? 'up' : 'down'}">${pct(x.hot)}</b></span></div>`;
+  const pc = w.pace;
+  const pace = !pc ? '' : pc.need <= 0 ? `You’ve already passed what ${esc(w.opp.name)} is projected to finish with.`
+    : w.margin < 0 ? `To catch them you need <b>${f1(pc.need)}</b> points per game over your ${pc.games} games left. You’re projected for ${f1(pc.proj)}.`
+    : `You need <b>${f1(pc.need)}</b> points per game over your ${pc.games} games left to finish level with them. You’re projected for ${f1(pc.proj)}.`;
+  return `<section class="card" id="weekodds"><h3>How this week could go <span class="r muted small">vs ${esc(w.opp.name)}</span></h3>
+    <div class="grid2 wk-grid">
+      <div><div class="rk-label">Final margin · highlighted = you win (${pct(w.wp)})</div>${curve}</div>
+      <div><div class="rk-label">Your win chance, day by day · dashed = 50%</div>${path}</div>
+    </div>
+    <p class="wk-say">8 times in 10 you end up somewhere between <b>${bying(w.lo)}</b> and <b>${bying(w.hi)}</b>. ${pace}</p>
+    <div class="grid2 wk-grid">
+      <div><div class="rk-label">Your swing players</div>${w.mine.map(row).join('') || '<p class="muted small">No games left.</p>'}</div>
+      <div><div class="rk-label">Their swing players</div>${w.theirs.map(row).join('') || '<p class="muted small">No games left.</p>'}</div>
+    </div>
+    <p class="muted small" style="margin-bottom:0">Swing players: your win chance if that player’s remaining games run cold or hot. Earlier days are rebuilt from the scores then plus today’s rosters.</p></section>`;
 }
 
 // Remaining days of the live matchup: your projected points and games vs theirs.
@@ -1103,7 +1173,7 @@ function vPlayoffs() {
 
   const stash = an.waivers.filter(w => !A.isOut(w.p)).map(w => ({ ...w, poPts: w.v * w.poGames })).sort((a, b) => b.poPts - a.poPts).slice(0, 8);
 
-  return `${off}<section class="card"><h3>${esc(an.my.name)} in the fantasy playoffs <span class="r muted small">Highlighted = more games than usual</span></h3>
+  return `${vBracket()}${off}<section class="card"><h3>${esc(an.my.name)} in the fantasy playoffs <span class="r muted small">Highlighted = more games than usual</span></h3>
       <div class="scrollx"><table><thead><tr><th>Player</th>${myHead}<th class="num">Total</th><th class="num" title="Proj/G × playoff games that count for you (bye rounds don't)">Proj FP</th></tr></thead><tbody>${myRows}</tbody></table></div></section>
     <div class="grid2">
       <section class="card"><h3>NBA games by playoff round</h3>
@@ -1112,6 +1182,35 @@ function vPlayoffs() {
         ${focusLeft() && !focusLeft().some(id => id > m.regularPeriods) ? '<p class="muted">None of your focus matchups are in the playoffs, so playoff stashes count for nothing right now.</p>' : `${stash.map(w => `<div class="pick">${pCell(w.p)}<div class="num small muted">${f1(w.v)} proj/G<br>${w.poGames} PO games</div><div class="gain">${f0(w.poPts)}</div>${xBtn(w.p.id)}</div>`).join('')}
         <p class="muted small">Grab these a couple of weeks before the trade deadline / playoffs while they're cheap.</p>`}</section>
     </div>`;
+}
+
+// Road to the title: the projected bracket and every team's chance to win it all.
+function vBracket() {
+  const { an, model: m } = state;
+  const odds = getOdds();
+  const br = odds.hasTitle ? memo('bracket', () => A.projectedBracket(m, state.settings.basis, odds)) : null;
+  if (!br) return '';
+  const me = an.my.id, mine = teamOdds(odds, me);
+  const last = br.rounds.length - 1;
+  const rname = i => (i === last ? 'Final' : i === last - 1 ? 'Semifinals' : i === last - 2 ? 'Quarterfinals' : `Round ${i + 1}`);
+  const slot = (x, g, p, proj) => `<div class="bk-t ${x.id === g.winner ? 'w' : 'l'} ${x.id === me ? 'mine' : ''}"><i>${x.seed}</i><button class="tlink" data-view="${x.id}" title="${esc(teamName(x.id))}${proj != null && !g.done ? ` · ${f0(proj)} projected this round` : ''}">${esc(teamName(x.id))}</button><b>${g.done ? (p ? '✓' : '') : pct(p)}</b></div>`;
+  const cols = br.rounds.map((r, i) => `<div class="bk-col"><div class="bk-h">${rname(i)}<span>${A.periodRange(m, r.period)}</span></div><div class="bk-games">${r.games.map(g => (g.b
+    ? `<div class="bk-s"><div class="bk-g">${slot(g.a, g, g.p, g.aProj)}${slot(g.b, g, 1 - g.p, g.bProj)}</div></div>`
+    : `<div class="bk-s"><div class="bk-g bye"><div class="bk-t w ${g.a.id === me ? 'mine' : ''}"><i>${g.a.seed}</i><button class="tlink" data-view="${g.a.id}">${esc(teamName(g.a.id))}</button><b>bye</b></div></div></div>`)).join('')}</div></div>`).join('');
+  const inIt = br.rounds[0].games.some(g => g.a.id === me || g.b?.id === me);
+  const rank = m.teams.map(t => t.id).sort((a, b) => odds.teams[a].seed - odds.teams[b].seed).indexOf(me) + 1;
+  const say = br.drawn && !inIt ? `${esc(an.my.name)} didn’t make the bracket.`
+    : `<b>${esc(an.my.name)}</b>: ${mine.playoff} to make the playoffs, ${mine.final} to reach the final, <b>${mine.title}</b> to win it all.${inIt ? '' : ` Projected to finish ${rank}${rank % 10 === 1 && rank !== 11 ? 'st' : rank % 10 === 2 && rank !== 12 ? 'nd' : rank % 10 === 3 && rank !== 13 ? 'rd' : 'th'}, outside the top ${m.playoffTeamCount}.`}`;
+  const top = Math.max(0.01, ...m.teams.map(t => odds.teams[t.id].title));
+  const list = m.teams.slice().sort((a, b) => odds.teams[b.id].title - odds.teams[a.id].title || odds.teams[b.id].playoff - odds.teams[a.id].playoff).map(t => {
+    const o = odds.teams[t.id], x = teamOdds(odds, t.id);
+    return `<div class="to-row ${t.id === me ? 'mine' : ''}" title="${x.playoff} to make the playoffs · ${x.final} to reach the final"><button class="tlink" data-view="${t.id}">${esc(t.name)}</button><div class="to-bar"><i style="width:${(o.title / top * 100).toFixed(1)}%"></i></div><b>${x.title}</b></div>`;
+  }).join('');
+  return `<section class="card" id="bracket"><h3>Road to the title <span class="r muted small">${br.drawn ? 'the bracket, with favorites picked for games not played yet' : 'the bracket if the standings finish as projected'}</span></h3>
+    <p class="bk-say">${say}</p>
+    <div class="scrollx"><div class="bk ${br.reseed ? 'loose' : ''}">${cols}<div class="bk-col champ"><div class="bk-h">Champion</div><div class="bk-games"><div class="bk-s"><div class="bk-champ"><span aria-hidden="true">🏆</span><button class="tlink" data-view="${br.champion}">${esc(teamName(br.champion))}</button><small>${br.rounds[last].games[0]?.done ? 'league champion' : 'if every favorite wins'}</small></div></div></div></div></div></div>
+    <div class="rk-label">Who wins it all</div><div class="to-list">${list}</div>
+    <p class="muted small" style="margin-bottom:0">From 3,000 simulated seasons, each played through the bracket with every team's projected score that round (current rosters, injuries, NBA schedule). The bracket shows only the most likely path; the odds count every path.${m.playoffTeamCount !== 2 ** Math.round(Math.log2(m.playoffTeamCount)) ? ' Top seeds get first-round byes.' : ''}${br.reseed ? ' Your league reseeds after each round.' : ''}</p></section>`;
 }
 
 function standings() {
@@ -1130,11 +1229,11 @@ function vLeague() {
     const cls = [t.id === an.my.id ? 'me' : '', i + 1 === m.playoffTeamCount ? 'line' : ''].join(' ');
     const o = odds.teams[t.id];
     return `<tr class="${cls}"><td class="num muted">${i + 1}</td><td><button class="tlink" data-view="${t.id}" title="View as this team">${t.id === main ? '<span class="star">★</span> ' : ''}${esc(t.name)}</button></td><td class="num">${t.wins}-${t.losses}${t.ties ? '-' + t.ties : ''}</td><td class="num">${gb ? gb.toFixed(1) : '–'}</td><td class="num">${f0(t.pf)}</td>
-      <td class="num muted">${Math.round(o.expW)}-${Math.round(o.expL)}</td>${oc(o.playoff)}${odds.byes ? oc(o.bye) : ''}</tr>`;
+      <td class="num muted">${Math.round(o.expW)}-${Math.round(o.expL)}</td>${oc(o.playoff)}${odds.byes ? oc(o.bye) : ''}${odds.hasTitle ? `<td class="num"><b class="${o.title >= 1 / m.teams.length ? 'up' : ''}">${teamOdds(odds, t.id).title}</b></td>` : ''}</tr>`;
   }).join('');
   return `<div class="grid2">
     <section class="card"><h3>Standings & playoff odds <span class="r muted small">click a team to view as them</span></h3>
-      <div class="scrollx"><table><thead><tr><th class="num">#</th><th>Team</th><th class="num">W-L</th><th class="num">GB</th><th class="num">PF</th><th class="num" title="Projected final record">Proj</th><th class="num" title="Chance to make the playoffs">Playoffs</th>${odds.byes ? '<th class="num" title="Chance of a first-round bye">Bye</th>' : ''}</tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="scrollx"><table><thead><tr><th class="num">#</th><th>Team</th><th class="num">W-L</th><th class="num">GB</th><th class="num">PF</th><th class="num" title="Projected final record">Proj</th><th class="num" title="Chance to make the playoffs">Playoffs</th>${odds.byes ? '<th class="num" title="Chance of a first-round bye">Bye</th>' : ''}${odds.hasTitle ? '<th class="num" title="Chance to win the league (see the bracket on the Playoffs tab)">Title</th>' : ''}</tr></thead><tbody>${rows}</tbody></table></div>
       <p class="muted small">${odds.simulated ? `Simulated the ${odds.simulated} remaining regular-season matchups 3,000 times using each team's projected scores. Ties broken by points for.` : 'Regular season is over.'} Dashed line = playoff cut (top ${m.playoffTeamCount}).</p></section>
     ${vRules()}
   </div>
@@ -1175,7 +1274,7 @@ function vPower(st) {
 }
 
 function getOdds() {
-  const key = `${state.model.fetchedAt || 'demo'}:${state.settings.basis}:${adjustOn()}:${playoffsOn()}`;
+  const key = `${state.model.fetchedAt || 'demo'}:${state.settings.basis}:${adjustOn()}:${playoffsOn()}:${state.pv || 0}`;
   if (state.oddsCache?.key !== key) state.oddsCache = { key, odds: A.playoffOdds(state.model, state.settings.basis) };
   return state.oddsCache.odds;
 }
@@ -1887,6 +1986,7 @@ function vMatchups() {
 
   return `<section class="card"><h3>Week ${m.currentPeriod} scoreboard <span class="r muted small">${A.periodRange(m, m.currentPeriod)} · live score + projected final <button class="link" data-act="recap">Copy recap</button></span></h3>
       <div class="board-list">${live || '<p class="muted">No matchups this week.</p>'}</div></section>
+    ${vRooting()}
     ${vMatchupDays()}
     ${vMatter()}
     ${vBreakdown()}
@@ -1992,6 +2092,33 @@ function recapText() {
   }
   lines.push('— via LinedUpBetter');
   return lines.join('\n');
+}
+
+// ---- Who to root for this week, in the matchups you're not in
+function vRooting() {
+  const { an, model: m } = state;
+  const g = memo('root', () => A.rootingGuide(m, state.settings.basis, an.my.id));
+  if (!g) return '';
+  const seed = g.metric === 'seed';
+  const what = { playoff: 'playoff odds', bye: 'first-round bye odds', seed: 'average finish' }[g.metric];
+  const show = x => (seed ? f1(x) : podds(x));
+  const small = x => x.swing < (seed ? 0.05 : 0.005);
+  const amt = x => (seed ? `+${x.swing.toFixed(1)}` : `+${(x.swing * 100).toFixed(x.swing < 0.1 ? 1 : 0)}%`);
+  const rows = g.games.map(x => {
+    const lose = x.root === x.home ? x.away : x.home, p = x.root === x.home ? x.wp : 1 - x.wp, flat = !x.mine && small(x);
+    return `<div class="root ${x.mine ? 'mine' : ''} ${flat ? 'flat' : ''}">
+      <span class="tag-root">${x.mine ? 'You' : flat ? 'Either' : 'Root'}</span>
+      <div><button class="tlink" data-view="${x.root.id}"><b>${esc(x.root.name)}</b></button> <span class="muted">over</span> <button class="tlink" data-view="${lose.id}">${esc(lose.name)}</button><br><span class="small muted">${pct(p)} chance right now</span></div>
+      <div class="root-v">${flat ? '<span class="muted small">barely matters</span>' : `<b>${amt(x)}</b><span class="small muted">${seed ? 'spots higher' : what}</span>`}</div></div>`;
+  }).join('');
+  // Worst case, now and best case on one scale.
+  const lo = seed ? 1 : 0, hi = seed ? m.teams.length : 1, at = x => { const v = (x - lo) / (hi - lo) * 100; return Math.max(0, Math.min(100, seed ? 100 - v : v)); };
+  const a = at(g.worst), b = at(g.best), n = at(g.now);
+  return `<section class="card" id="rooting"><h3>Who to root for <span class="r muted small">this week's results that help ${esc(an.my.name)}</span></h3>
+    <div class="rr"><div class="rr-bar"><i style="left:${a.toFixed(1)}%;width:${Math.max(0.5, b - a).toFixed(1)}%"></i><u style="left:${n.toFixed(1)}%"></u></div>
+      <div class="rr-l"><span>Everything goes wrong <b class="down">${show(g.worst)}</b></span><span>${what} now <b>${show(g.now)}</b></span><span>Everything goes your way <b class="up">${show(g.best)}</b></span></div></div>
+    ${rows}
+    <p class="muted small" style="margin-bottom:0">Each number is how much ${seed ? 'higher you finish on average' : `better your ${what} are`} if that team wins instead of losing, with everything else the same, over 4,000 simulated seasons.${g.metric === 'bye' ? ' This week can’t move your playoff odds much, so this looks at the bye.' : seed ? ' This week can’t move your playoff odds much, so this looks at where you finish.' : ''}</p></section>`;
 }
 
 // ---- Matchups that matter (leverage) + who to stream for them
@@ -2490,6 +2617,7 @@ document.addEventListener('click', async e => {
     navigator.clipboard.writeText(recapText()).then(() => toast('Recap copied: paste it in your group chat'), () => toast('Couldn\'t copy. Try again.'));
     return;
   }
+  if (act === 'search') { openPalette(); return; }
   if (act === 'refresh') load(true);
   if (act === 'signin') chrome.tabs.create({ url: 'https://www.espn.com/login' });
   if (act === 'expand') chrome.tabs.create({ url: chrome.runtime.getURL('popup.html?full=1') });
@@ -2516,6 +2644,7 @@ function setTab(tab) {
   if (tab !== 'settings' && state.settings.lastTab !== tab) { state.settings.lastTab = tab; saveSettings(); }
   render();
   document.querySelector('main')?.scrollTo(0, 0);
+  window.scrollTo(0, 0); // the full-tab view scrolls the page, not <main>
 }
 function scrollToAnalyzer() {
   const el = document.getElementById('analyzer');
@@ -2558,8 +2687,75 @@ document.addEventListener('input', e => {
   clearTimeout(noteTimer);
   noteTimer = setTimeout(savePNotes, 300);
 });
-// Shortcuts: 1–9 switch tabs, ←/→ step weeks, R refreshes, Esc closes the player panel.
+// ---------- quick search (⌘K, Ctrl+K or /): players, teams and pages
+// Lives outside #app, so re-renders don't touch it.
+const JUMPS = [
+  ['Best pickups this week', 'waivers', 'pickups'], ['How this week could go', 'overview', 'weekodds'], ['Who to root for', 'matchups', 'rooting'],
+  ['Road to the title', 'playoffs', 'bracket'], ['Trade finder', 'trade', 'finder'], ['Trade analyzer', 'trade', 'analyzer'], ['What if: swap in players', 'waivers', 'whatif'],
+  ['Every matchup, day by day', 'matchups', 'mdays'], ['Focus matchups', 'matchups', 'focus'], ['NBA schedule', 'slate', 'nbaweek'],
+  ['Schedule luck', 'fun', 'fun-luck'], ['Trade report card', 'fun', 'fun-trades'], ['Season awards', 'fun', 'fun-awards'],
+];
+// Accents don't matter ("doncic" finds Dončić), and neither do dots or apostrophes.
+const plain = t => String(t).normalize('NFD').replace(/[\u0300-\u036f.'’]/g, '').replace(/đ/gi, 'd').toLowerCase();
+function paletteItems(q) {
+  const m = state.model, words = plain(q).split(/[\s-]+/).filter(Boolean);
+  const pages = [...JUMPS.map(([t, tab, id]) => ({ t, sub: TABS.find(x => x[0] === tab)[1], kind: 'Go to', tab, id })), ...TABS.map(([tab, t]) => ({ t, sub: 'Tab', kind: 'Go to', tab }))];
+  if (!words.length) return pages.slice(0, 7);
+  // Every word must appear; the start of a word beats the middle of one.
+  const score = t => {
+    const name = plain(t), parts = name.split(/[\s-]+/);
+    let s = name.startsWith(words.join(' ')) ? 40 : 0;
+    for (const w of words) { if (parts.some(x => x.startsWith(w))) s += 20; else if (name.includes(w)) s += 5; else return 0; }
+    return s;
+  };
+  const teams = m.teams.map(t => ({ t: t.name, sub: `${t.wins}-${t.losses} · view as this team`, kind: 'Team', team: t.id }));
+  const players = [...state.index.values()].map(({ p, ownerId }) => ({ t: p.name, sub: `${abbr(p)} · ${p.eligible?.join('/') || p.pos} · ${ownerId == null ? 'free agent' : teamName(ownerId)} · ${f1(val(p))} proj`, kind: 'Player', player: p.id, boost: Math.min(15, val(p) / 4) }));
+  return [...pages, ...teams, ...players].map(x => ({ ...x, s: score(x.t) })).filter(x => x.s > 0)
+    .sort((a, b) => (b.s + (b.boost ?? 8)) - (a.s + (a.boost ?? 8))).slice(0, 8);
+}
+let palette = null;
+function closePalette() { palette?.el.remove(); palette = null; }
+function openPalette() {
+  if (palette || !state.model || state.loading) return;
+  const el = document.createElement('div');
+  el.className = 'pal';
+  el.innerHTML = `<div class="pal-box" role="dialog" aria-label="Search"><input type="text" placeholder="Search players, teams, pages…" aria-label="Search players, teams and pages" autocomplete="off" spellcheck="false"><div class="pal-list" role="listbox"></div><div class="pal-foot"><span>↑ ↓ to move</span><span>Enter to open</span><span>Esc to close</span></div></div>`;
+  document.body.appendChild(el);
+  const input = el.querySelector('input'), list = el.querySelector('.pal-list');
+  palette = { el, items: [], i: 0 };
+  const draw = () => {
+    list.innerHTML = palette.items.map((x, i) => `<div class="pal-i ${i === palette.i ? 'on' : ''}" role="option" aria-selected="${i === palette.i}" data-i="${i}"><span class="pal-k">${x.kind}</span><b>${esc(x.t)}</b><span class="muted small">${esc(x.sub)}</span></div>`).join('') || '<p class="muted small pal-none">Nothing matches. Players show up here if they’re on a roster or among the free agents loaded.</p>';
+    list.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
+  };
+  const go = x => {
+    if (!x) return;
+    closePalette();
+    if (x.player) { state.openPlayer = x.player; state.keepScroll = true; render(); return; }
+    if (x.team) { setView(x.team); toast(`Viewing as ${x.t}`); return; }
+    state.openPlayer = null; setTab(x.tab);
+    if (x.id) document.getElementById(x.id)?.scrollIntoView({ block: 'start' });
+  };
+  const search = () => { palette.items = paletteItems(input.value); palette.i = 0; draw(); };
+  input.addEventListener('input', search);
+  el.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (e.key === 'Escape' || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k')) { e.preventDefault(); closePalette(); return; }
+    const n = palette.items.length;
+    if (e.key === 'Enter') { e.preventDefault(); go(palette.items[palette.i]); return; }
+    if (n && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); palette.i = (palette.i + (e.key === 'ArrowDown' ? 1 : n - 1)) % n; draw(); }
+  });
+  el.addEventListener('click', e => {
+    e.stopPropagation();
+    const hit = e.target.closest('[data-i]');
+    if (hit) go(palette.items[+hit.dataset.i]); else if (e.target === el) closePalette();
+  });
+  search();
+  input.focus();
+}
+
+// Shortcuts: 1–9 switch tabs, ←/→ step weeks, R refreshes, ⌘K or / searches, Esc closes the player panel.
 document.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); return; }
   if (e.key === 'Escape' && state.openPlayer != null) { state.openPlayer = null; state.keepScroll = true; render(); return; }
   if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest?.('input, textarea, select')) return;
   if (/^[1-9]$/.test(e.key) && TABS[+e.key - 1]) { setTab(TABS[+e.key - 1][0]); return; }
@@ -2567,6 +2763,7 @@ document.addEventListener('keydown', e => {
     document.querySelector(`.arrow[aria-label="${e.key === 'ArrowLeft' ? 'Previous' : 'Next'} week"]:not([disabled]), .arrow[aria-label="${e.key === 'ArrowLeft' ? 'Previous' : 'Next'} slate week"]:not([disabled])`)?.click();
     return;
   }
+  if (e.key === '/') { e.preventDefault(); openPalette(); return; }
   if (e.key === 'r' || e.key === 'R') load(true);
 });
 document.addEventListener('change', async e => {
